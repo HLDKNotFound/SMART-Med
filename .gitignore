@@ -1,0 +1,37 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Datasets, Outputs, Logs & Model Weights
+SMART-Med/dataset/
+SMART-Med/outputs/
+SMART-Med/output/
+SMART-Med/log/
+SMART-Med/logs/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Notebooks & Marimo
+__marimo__/
+.ipynb_checkpoints/
+
+# OS & Misc
+.DS_Store
+Thumbs.db
+archive/
