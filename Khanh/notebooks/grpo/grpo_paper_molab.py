@@ -15,6 +15,7 @@
 #     "huggingface_hub",
 #     "datasets",
 #     "python-dotenv",
+#     "pyyaml",
 #     "numpy>=1.26.0",
 #     "pandas",
 # ]
@@ -39,7 +40,6 @@ def _():
     import json
     import re
     import subprocess
-    import sys
     import time
     from pathlib import Path
 
@@ -55,11 +55,14 @@ def _():
         torch.backends.cudnn.benchmark = True
 
     _possible_roots = [
+        *Path(__file__).resolve().parents,
+        Path.cwd() / "Khanh",
         Path.cwd(),
         Path("/marimo"),
         Path("/workspace"),
         Path("/content"),
         Path.cwd().parent,
+        Path.cwd().parent.parent,
     ]
     _workspace_root = next(
         (
@@ -101,6 +104,37 @@ def _():
         "HF_UN": str(_parsed_env.get("HF_UN") or os.environ.get("HF_UN") or ""),
     }
 
+    PAPER_GRPO_CONFIG = {
+        "base_model": "Qwen/Qwen3-VL-4B-Instruct",
+        "judge_base_model": "Qwen/Qwen3-VL-2B-Instruct",
+        "dataset": "grpo.jsonl",
+        "tuner_type": "lora",
+        "lora_rank": 16,
+        "lora_alpha": 32,
+        "torch_dtype": "bfloat16",
+        "attn_impl": "sdpa",
+        "num_train_epochs": 1,  # Paper Appendix A: 1 epoch
+        "learning_rate": "1e-6",  # Paper Appendix A: 1e-6
+        "num_generations": 6,  # Paper Appendix A: G=6
+        "per_device_train_batch_size": 6,  # Must be divisible by num_generations on 1 GPU
+        "per_device_eval_batch_size": 6,
+        "gradient_accumulation_steps": 3,  # Paper Appendix A: ga=3
+        "max_completion_length": 768,
+        "temperature": 1.0,
+        "beta": "0.001",
+        "num_iterations": 1,
+        "warmup_ratio": 0.05,
+        "split_dataset_ratio": 0.1,
+        "eval_steps": 20,
+        "save_steps": 20,
+        "save_total_limit": 5,
+        "logging_steps": 10,
+        "dataloader_num_workers": 4,
+        "reward_funcs": ["medical_vqa_acc", "medical_vqa_format", "medical_vqa_judge"],
+        "reward_weights": "1 2 1",
+        "judge_batch_size": 6,
+    }
+
     def find_latest_checkpoint(output_dir: Path) -> Path | None:
         """Locate the most recent checkpoint-* directory inside an ms-swift output folder."""
         if not output_dir.exists():
@@ -122,18 +156,27 @@ def _():
         nested = find_latest_checkpoint(root)
         if nested and (nested / "adapter_config.json").exists():
             return nested
-        return root
+        raise FileNotFoundError(f"Could not find adapter_config.json inside {root}")
 
-    def resolve_adapter_source(spec: str, hf_un: str, cache_dir: Path, token: str) -> Path:
-        """Resolve a local adapter checkpoint path or download a HuggingFace LoRA repo locally."""
+    def _normalize_hf_repo_spec(spec: str, hf_un: str) -> str:
+        clean = spec.strip()
+        m_url = re.match(r"^https?://huggingface\.co/([^/\s]+/[^/\s?#]+)", clean)
+        if m_url:
+            return m_url.group(1).rstrip("/")
+        if "/" in clean:
+            return clean
+        return f"{hf_un}/{clean}" if hf_un else clean
+
+    def resolve_adapter_from_hf_or_local(spec: str, hf_un: str, cache_dir: Path, token: str) -> Path:
+        """Resolve a local LoRA directory or download a HuggingFace LoRA repo locally."""
         clean = spec.strip()
         if not clean:
-            raise ValueError("Adapter source không được để trống.")
+            raise ValueError("Adapter source cannot be empty.")
         for candidate in (Path(clean), REPO_DIR / clean, REPO_DIR.parent / clean):
             if candidate.exists():
                 return _unwrap_adapter_dir(candidate.resolve())
 
-        repo_id = clean if "/" in clean else (f"{hf_un}/{clean}" if hf_un else clean)
+        repo_id = _normalize_hf_repo_spec(clean, hf_un)
         cache_dir.mkdir(parents=True, exist_ok=True)
         snapshot_download(
             repo_id=repo_id,
@@ -282,7 +325,7 @@ def _():
         commit_msg: str,
         base_model_id: str | None = None,
     ) -> str:
-        """Create HuggingFace model repo (public by default) and upload trained LoRA checkpoint."""
+        """Create HuggingFace model repo and upload trained LoRA checkpoint."""
         _sanitize_hf_checkpoint_metadata(Path(local_dir), base_model_id=base_model_id)
         api = HfApi(token=token)
         api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
@@ -296,6 +339,7 @@ def _():
 
     return (
         ENV_DEFAULTS,
+        PAPER_GRPO_CONFIG,
         Path,
         REPO_DIR,
         find_latest_checkpoint,
@@ -304,7 +348,7 @@ def _():
         os,
         pd,
         push_folder_to_hf,
-        resolve_adapter_source,
+        resolve_adapter_from_hf_or_local,
         run_swift_command,
         snapshot_download,
         time,
@@ -313,7 +357,7 @@ def _():
 
 
 @app.cell
-def _(ENV_DEFAULTS, mo, torch):
+def _(ENV_DEFAULTS, PAPER_GRPO_CONFIG, mo, torch):
     _gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU (No CUDA)"
     _vram_gb = (
         round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
@@ -321,25 +365,16 @@ def _(ENV_DEFAULTS, mo, torch):
         else 0.0
     )
     _env_status = (
-        f"Đã nạp `.env` từ `{ENV_DEFAULTS['ENV_PATH']}` (`HF_UN={ENV_DEFAULTS['HF_UN']}`)"
+        f"Loaded `.env` from `{ENV_DEFAULTS['ENV_PATH']}` (`HF_UN={ENV_DEFAULTS['HF_UN']}`)"
         if ENV_DEFAULTS["ENV_PATH"]
-        else "Không tìm thấy `.env` — vui lòng nhập `HF_TOKEN` và `HF_UN` bên dưới"
+        else "No `.env` found — please enter `HF_TOKEN` and `HF_UN` below"
     )
     _un_prefix = f"{ENV_DEFAULTS['HF_UN']}/" if ENV_DEFAULTS["HF_UN"] else ""
-
-    preset_mode = mo.ui.dropdown(
-        options=[
-            "Paper Appendix A (1 epoch, lr=1e-6, G=6, ga=3) - Recommended",
-            "Official Repo scripts/grpo.sh (3 epochs, lr=3e-6, G=8, ga=2)",
-        ],
-        value="Paper Appendix A (1 epoch, lr=1e-6, G=6, ga=3) - Recommended",
-        label="Preset Hyperparameters GRPO",
-    )
 
     hf_token_input = mo.ui.text(
         value=ENV_DEFAULTS["HF_TOKEN"],
         kind="password",
-        label="HF_TOKEN (từ .env)",
+        label="HF_TOKEN (from .env)",
         placeholder="hf_...",
     )
     hf_un_input = mo.ui.text(
@@ -349,46 +384,88 @@ def _(ENV_DEFAULTS, mo, torch):
     )
     sft_adapter_source = mo.ui.text(
         value=f"{_un_prefix}SMART-Med-Qwen3-VL-4B-SFT",
-        label="SFT Adapter (HF repo hoặc local path từ Bước 2)",
+        label="SFT LoRA Repo on HuggingFace (or local path)",
+        placeholder="username/SMART-Med-Qwen3-VL-4B-SFT",
     )
     judge_adapter_source = mo.ui.text(
         value=f"{_un_prefix}SMART-Med-Qwen3-VL-2B-Judge",
-        label="Judge Adapter (HF repo hoặc local path từ Bước 1)",
+        label="Reward Judge LoRA Repo on HuggingFace (or local path)",
+        placeholder="username/SMART-Med-Qwen3-VL-2B-Judge",
     )
     hf_grpo_repo = mo.ui.text(
         value="SMART-Med-Qwen3-VL-4B-GRPO",
-        label="Tên repo GRPO trên HF",
+        label="Target HuggingFace GRPO Repository Name",
     )
-    hf_private = mo.ui.switch(value=False, label="Private HF Repo (Tắt = Public)")
-    use_hf_source = mo.ui.switch(value=True, label="Tải base model từ HuggingFace (--use_hf true)")
-    push_to_hf = mo.ui.switch(value=True, label="Tự động Push Public lên HuggingFace")
+    hf_private = mo.ui.switch(value=False, label="Private Repo (Off = Public)")
+    push_to_hf = mo.ui.switch(value=True, label="Auto-Push Public Repo to HuggingFace")
+    use_hf_source = mo.ui.switch(value=True, label="Download Base Models from HuggingFace (--use_hf true)")
 
-    start_grpo_btn = mo.ui.run_button(label="🚀 3/3 Finetune GRPO (Qwen3-VL-4B + Judge VLM) & Push Public HF")
+    grpo_bs_input = mo.ui.number(
+        start=6,
+        stop=48,
+        value=PAPER_GRPO_CONFIG["per_device_train_batch_size"],
+        step=6,
+        label="Per-Device BS (must be divisible by num_generations=6)",
+    )
+    grpo_grad_accum_input = mo.ui.number(
+        start=1,
+        stop=32,
+        value=PAPER_GRPO_CONFIG["gradient_accumulation_steps"],
+        step=1,
+        label="Gradient Accumulation (Paper Appendix A: 3)",
+    )
+    judge_bs_input = mo.ui.number(
+        start=1,
+        stop=24,
+        value=PAPER_GRPO_CONFIG["judge_batch_size"],
+        step=1,
+        label="JUDGE_BATCH_SIZE (96GB: 6)",
+    )
+
+    start_grpo_btn = mo.ui.run_button(
+        label="🚀 Download HF Weights & Start GRPO (SMART-Med Paper)"
+    )
+
+    _hp_rows = [
+        {"Parameter": "Policy Base Model", "Value": PAPER_GRPO_CONFIG["base_model"], "Source": "Paper Appendix A"},
+        {"Parameter": "Initial Policy Adapter", "Value": "SFT LoRA downloaded from HuggingFace", "Source": "Paper Sec 3.2 & Appendix A"},
+        {"Parameter": "Frozen Reward Judge", "Value": f"{PAPER_GRPO_CONFIG['judge_base_model']} + Judge LoRA (HF)", "Source": "Paper Appendix A"},
+        {"Parameter": "Dataset", "Value": "JayceonHo/MedVR-3K (`grpo.jsonl`, 494 high-diff samples)", "Source": "Paper Appendix A"},
+        {"Parameter": "LoRA Rank / Alpha", "Value": f"r={PAPER_GRPO_CONFIG['lora_rank']}, alpha={PAPER_GRPO_CONFIG['lora_alpha']} (bf16)", "Source": "Paper Appendix A + grpo.sh"},
+        {"Parameter": "Epochs / LR", "Value": f"{PAPER_GRPO_CONFIG['num_train_epochs']} epoch / lr={PAPER_GRPO_CONFIG['learning_rate']}", "Source": "Paper Appendix A"},
+        {"Parameter": "Generations (G) / Grad Accum", "Value": f"G={PAPER_GRPO_CONFIG['num_generations']} / grad_accum={PAPER_GRPO_CONFIG['gradient_accumulation_steps']}", "Source": "Paper Appendix A"},
+        {"Parameter": "KL Beta / Temp / Max Comp", "Value": f"beta={PAPER_GRPO_CONFIG['beta']} / temp={PAPER_GRPO_CONFIG['temperature']} / max_comp={PAPER_GRPO_CONFIG['max_completion_length']}", "Source": "scripts/grpo.sh"},
+        {"Parameter": "Reward Funcs & Weights", "Value": f"{', '.join(PAPER_GRPO_CONFIG['reward_funcs'])} ({PAPER_GRPO_CONFIG['reward_weights']})", "Source": "Paper Eq. 4-7 + grpo.sh"},
+    ]
 
     mo.vstack(
         [
             mo.md(
-                f"## SMART-Med — Bước 3/3: GRPO Reinforcement Learning (`Qwen3-VL-4B-Instruct`)\n"
-                f"- **GPU:** `{_gpu_name}` (`{_vram_gb} GB VRAM` — chạy đồng thời Policy 4B + Frozen Judge 2B trên 1x RTX PRO 6000 Blackwell 96GB)\n"
+                f"## SMART-Med — GRPO Reinforcement Learning (Paper Standards)\n"
+                f"- **GPU:** `{_gpu_name}` (`{_vram_gb} GB VRAM` — hosts 4B Policy + frozen 2B Judge simultaneously)\n"
                 f"- **Env:** {_env_status}\n"
-                f"- **Paper Pipeline (Appendix A & Sec. 3.2):** Khởi tạo từ SFT LoRA (Bước 2), tối ưu trên **494 mẫu độ khó cao** (`grpo.jsonl`) "
-                f"với 3 reward: `medical_vqa_acc` (CAR), `medical_vqa_format`, và `medical_vqa_judge` (Judgment VLM Bước 1 đóng băng)."
+                f"- **Pipeline:** Downloads your SFT LoRA and Reward Judge LoRA weights from HuggingFace, "
+                f"then runs **GRPO** on the 494 high-difficulty samples in `grpo.jsonl` using Paper Appendix A hyperparameters."
             ),
-            preset_mode,
-            mo.md("### Cấu hình HuggingFace (.env — Public Repo) & Adapter đầu vào"),
+            mo.ui.table(_hp_rows),
+            mo.md("### HuggingFace Weights & Output Repository"),
             mo.hstack([hf_token_input, hf_un_input, hf_grpo_repo], wrap=True),
             mo.hstack([sft_adapter_source, judge_adapter_source], wrap=True),
-            mo.hstack([hf_private, use_hf_source, push_to_hf], wrap=True),
+            mo.hstack([push_to_hf, hf_private, use_hf_source], wrap=True),
+            mo.md("### Single-GPU Batch Configuration (RTX PRO 6000 96GB)"),
+            mo.hstack([grpo_bs_input, grpo_grad_accum_input, judge_bs_input], wrap=True),
             start_grpo_btn,
         ]
     )
     return (
+        grpo_bs_input,
+        grpo_grad_accum_input,
         hf_grpo_repo,
         hf_private,
         hf_token_input,
         hf_un_input,
         judge_adapter_source,
-        preset_mode,
+        judge_bs_input,
         push_to_hf,
         sft_adapter_source,
         start_grpo_btn,
@@ -397,121 +474,26 @@ def _(ENV_DEFAULTS, mo, torch):
 
 
 @app.cell
-def _(mo, preset_mode):
-    _is_paper = "Paper" in preset_mode.value
-    lora_rank_input = mo.ui.number(start=4, stop=128, value=16, step=4, label="LoRA Rank (Paper: 16)")
-    lora_alpha_input = mo.ui.number(start=8, stop=256, value=32, step=8, label="LoRA Alpha (Paper: 32)")
-    grpo_epochs_input = mo.ui.number(
-        start=1,
-        stop=10,
-        value=1 if _is_paper else 3,
-        step=1,
-        label="GRPO Epochs (Paper: 1, grpo.sh: 3)",
-    )
-    grpo_lr_input = mo.ui.text(
-        value="1e-6" if _is_paper else "3e-6",
-        label="GRPO Learning Rate (Paper: 1e-6, grpo.sh: 3e-6)",
-    )
-    grpo_num_gen_input = mo.ui.number(
-        start=2,
-        stop=16,
-        value=6 if _is_paper else 8,
-        step=1,
-        label="num_generations (Paper: 6, grpo.sh: 8)",
-    )
-    grpo_bs_input = mo.ui.number(
-        start=2,
-        stop=32,
-        value=6 if _is_paper else 8,
-        step=1,
-        label="Per-Device BS (chia hết cho num_generations)",
-    )
-    grpo_grad_accum_input = mo.ui.number(
-        start=1,
-        stop=32,
-        value=3 if _is_paper else 2,
-        step=1,
-        label="Grad Accum (Paper: 3, grpo.sh: 2)",
-    )
-    grpo_max_comp_input = mo.ui.number(
-        start=256,
-        stop=2048,
-        value=768,
-        step=64,
-        label="max_completion_length (768)",
-    )
-    grpo_temp_input = mo.ui.number(
-        start=0.1,
-        stop=2.0,
-        value=1.0,
-        step=0.1,
-        label="temperature (1.0)",
-    )
-    grpo_beta_input = mo.ui.text(value="0.001", label="KL beta (0.001)")
-    grpo_reward_weights_input = mo.ui.text(value="1 2 1", label="Reward Weights (acc format judge)")
-    judge_batch_size_input = mo.ui.number(
-        start=1,
-        stop=16,
-        value=6 if _is_paper else 8,
-        step=1,
-        label="JUDGE_BATCH_SIZE (96GB: 6-8)",
-    )
-
-    mo.vstack(
-        [
-            mo.md("### Hyperparameters (GRPO & Judge Inference)"),
-            mo.hstack(
-                [
-                    lora_rank_input,
-                    lora_alpha_input,
-                    grpo_epochs_input,
-                    grpo_lr_input,
-                    grpo_num_gen_input,
-                    grpo_bs_input,
-                    grpo_grad_accum_input,
-                    grpo_max_comp_input,
-                    grpo_temp_input,
-                    grpo_beta_input,
-                    grpo_reward_weights_input,
-                    judge_batch_size_input,
-                ],
-                wrap=True,
-            ),
-        ]
-    )
-    return (
-        grpo_beta_input,
-        grpo_bs_input,
-        grpo_epochs_input,
-        grpo_grad_accum_input,
-        grpo_lr_input,
-        grpo_max_comp_input,
-        grpo_num_gen_input,
-        grpo_reward_weights_input,
-        grpo_temp_input,
-        judge_batch_size_input,
-        lora_alpha_input,
-        lora_rank_input,
-    )
-
-
-@app.cell
 def _(
+    PAPER_GRPO_CONFIG,
+    Path,
     REPO_DIR,
     hf_token_input,
     hf_un_input,
+    json,
     judge_adapter_source,
     mo,
     os,
-    resolve_adapter_source,
+    resolve_adapter_from_hf_or_local,
     sft_adapter_source,
     snapshot_download,
     start_grpo_btn,
     use_hf_source,
 ):
+    _is_script = mo.app_meta().mode == "script"
     mo.stop(
-        not start_grpo_btn.value,
-        mo.md("⏳ Nhập SFT Adapter + Judge Adapter ở trên rồi nhấn **🚀 3/3 Finetune GRPO (Qwen3-VL-4B + Judge VLM) & Push Public HF**."),
+        not _is_script and not start_grpo_btn.value,
+        mo.md("⏳ Verify the HuggingFace SFT/Judge repo names above, then click **🚀 Download HF Weights & Start GRPO (SMART-Med Paper)**."),
     )
 
     _token = hf_token_input.value.strip()
@@ -522,50 +504,80 @@ def _(
 
     DATASET_DIR = REPO_DIR / "dataset" / "MedVR-3K"
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
-    _required = ["grpo.jsonl", "imgs"]
-    _missing = [f for f in _required if not (DATASET_DIR / f).exists()]
-    if _missing:
-        mo.output.replace(mo.md(f"📥 Đang tải `JayceonHo/MedVR-3K` (thiếu: `{_missing}`)..."))
+    _grpo_file = DATASET_DIR / "grpo.jsonl"
+    _imgs_dir = DATASET_DIR / "imgs"
+
+    def _count_missing_grpo_images(ds_dir: Path) -> tuple[int, int, int]:
+        if not (ds_dir / "grpo.jsonl").exists():
+            return 0, 0, -1
+        _rows = 0
+        _total_refs = 0
+        _missing_refs = 0
+        with open(ds_dir / "grpo.jsonl", "r", encoding="utf-8") as _f:
+            for _line in _f:
+                if not _line.strip():
+                    continue
+                _rows += 1
+                _obj = json.loads(_line)
+                for _im in _obj.get("images", []):
+                    _total_refs += 1
+                    if not (ds_dir / _im).exists():
+                        _missing_refs += 1
+        return _rows, _total_refs, _missing_refs
+
+    _need_download = not _grpo_file.exists() or not _imgs_dir.exists()
+    if not _need_download:
+        _, _, _missing_cnt = _count_missing_grpo_images(DATASET_DIR)
+        _need_download = _missing_cnt != 0
+
+    if _need_download:
+        mo.output.replace(mo.md("📥 Downloading `grpo.jsonl` and `imgs/` from `JayceonHo/MedVR-3K`..."))
         snapshot_download(
             repo_id="JayceonHo/MedVR-3K",
             repo_type="dataset",
             local_dir=str(DATASET_DIR),
+            allow_patterns=["grpo.jsonl", "imgs/*"],
             token=_token or None,
         )
 
-    with open(DATASET_DIR / "grpo.jsonl", "r", encoding="utf-8") as _f:
-        _grpo_count = sum(1 for _ in _f)
+    _grpo_count, _total_img_refs, _missing_img_refs = _count_missing_grpo_images(DATASET_DIR)
+    if _missing_img_refs != 0:
+        raise FileNotFoundError(
+            f"Missing {_missing_img_refs}/{_total_img_refs} image(s) referenced in grpo.jsonl under {DATASET_DIR}"
+        )
 
-    mo.output.replace(mo.md("📥 Đang chuẩn bị SFT Adapter & Judge VLM Adapter..."))
-    resolved_sft_dir = resolve_adapter_source(
+    mo.output.replace(mo.md("📥 Downloading SFT LoRA & Reward Judge LoRA weights from HuggingFace..."))
+    resolved_sft_dir = resolve_adapter_from_hf_or_local(
         sft_adapter_source.value,
         _un,
-        REPO_DIR / "artifacts" / "sft_lora",
+        REPO_DIR / "artifacts" / "hf_sft_lora",
         _token,
     )
-    resolved_judge_dir = resolve_adapter_source(
+    resolved_judge_dir = resolve_adapter_from_hf_or_local(
         judge_adapter_source.value,
         _un,
-        REPO_DIR / "artifacts" / "judge_lora",
+        REPO_DIR / "artifacts" / "hf_judge_lora",
         _token,
     )
 
-    judge_base_model_ref = "Qwen/Qwen3-VL-2B-Instruct"
+    judge_base_model_ref = PAPER_GRPO_CONFIG["judge_base_model"]
     if use_hf_source.value:
         _local_2b = REPO_DIR / "artifacts" / "Qwen3-VL-2B-Instruct"
         if not (_local_2b / "config.json").exists():
-            mo.output.replace(mo.md("📥 Đang tải base `Qwen/Qwen3-VL-2B-Instruct` từ HuggingFace cho MedVLMReward..."))
+            mo.output.replace(
+                mo.md(f"📥 Downloading `{PAPER_GRPO_CONFIG['judge_base_model']}` from HuggingFace for MedVLMReward...")
+            )
             snapshot_download(
-                repo_id="Qwen/Qwen3-VL-2B-Instruct",
+                repo_id=PAPER_GRPO_CONFIG["judge_base_model"],
                 local_dir=str(_local_2b),
                 token=_token or None,
             )
         judge_base_model_ref = str(_local_2b)
 
     mo.md(
-        f"✅ **Sẵn sàng chạy GRPO**\n"
-        f"- **Dataset `grpo.jsonl` (high-difficulty):** `{_grpo_count}` mẫu\n"
-        f"- **SFT Adapter:** `{resolved_sft_dir}`\n"
+        f"✅ **GRPO Dataset & HuggingFace Adapters Ready**\n"
+        f"- **Dataset `grpo.jsonl` (high-difficulty):** `{_grpo_count}` samples (`{_total_img_refs}` image refs, missing: `{_missing_img_refs}`)\n"
+        f"- **SFT LoRA Adapter:** `{resolved_sft_dir}`\n"
         f"- **Judge VLM Base:** `{judge_base_model_ref}`\n"
         f"- **Judge VLM LoRA:** `{resolved_judge_dir}`"
     )
@@ -575,22 +587,14 @@ def _(
 @app.cell
 def _(
     DATASET_DIR,
+    PAPER_GRPO_CONFIG,
     REPO_DIR,
     find_latest_checkpoint,
-    grpo_beta_input,
     grpo_bs_input,
-    grpo_epochs_input,
     grpo_grad_accum_input,
-    grpo_lr_input,
-    grpo_max_comp_input,
-    grpo_num_gen_input,
-    grpo_reward_weights_input,
-    grpo_temp_input,
     json,
     judge_base_model_ref,
-    judge_batch_size_input,
-    lora_alpha_input,
-    lora_rank_input,
+    judge_bs_input,
     mo,
     resolved_judge_dir,
     resolved_sft_dir,
@@ -598,15 +602,16 @@ def _(
     time,
     use_hf_source,
 ):
-    grpo_output_root = REPO_DIR / "output" / "grpo"
-    _num_gen = int(grpo_num_gen_input.value)
+    grpo_output_root = REPO_DIR / "output" / "grpo_paper"
+    _num_gen = PAPER_GRPO_CONFIG["num_generations"]
     _bs = int(grpo_bs_input.value)
+    _ga = int(grpo_grad_accum_input.value)
     if _bs % _num_gen != 0:
         raise ValueError(
-            f"Trên 1 GPU (NPROC_PER_NODE=1), Per-Device BS ({_bs}) phải chia hết cho num_generations ({_num_gen})."
+            f"On a single GPU (NPROC_PER_NODE=1), Per-Device BS ({_bs}) must be divisible by num_generations ({_num_gen})."
         )
 
-    _weights = grpo_reward_weights_input.value.strip().split()
+    _weights = PAPER_GRPO_CONFIG["reward_weights"].split()
     _t0 = time.time()
     _cmd = [
         "swift",
@@ -614,67 +619,67 @@ def _(
         "--rlhf_type",
         "grpo",
         "--model",
-        "Qwen/Qwen3-VL-4B-Instruct",
+        PAPER_GRPO_CONFIG["base_model"],
         "--adapters",
         str(resolved_sft_dir),
         "--external_plugins",
         str(REPO_DIR / "scripts" / "plugin" / "medical_vqa_rewards.py"),
         "--reward_funcs",
-        "medical_vqa_acc",
-        "medical_vqa_format",
-        "medical_vqa_judge",
+        *PAPER_GRPO_CONFIG["reward_funcs"],
         "--reward_weights",
         *_weights,
         "--use_vllm",
         "false",
         "--tuner_type",
-        "lora",
+        PAPER_GRPO_CONFIG["tuner_type"],
         "--lora_rank",
-        str(int(lora_rank_input.value)),
+        str(PAPER_GRPO_CONFIG["lora_rank"]),
         "--lora_alpha",
-        str(int(lora_alpha_input.value)),
+        str(PAPER_GRPO_CONFIG["lora_alpha"]),
         "--torch_dtype",
-        "bfloat16",
+        PAPER_GRPO_CONFIG["torch_dtype"],
+        "--attn_impl",
+        PAPER_GRPO_CONFIG["attn_impl"],
         "--dataset",
-        str(DATASET_DIR / "grpo.jsonl"),
+        str(DATASET_DIR / PAPER_GRPO_CONFIG["dataset"]),
         "--load_from_cache_file",
         "true",
         "--split_dataset_ratio",
-        "0.1",
+        str(PAPER_GRPO_CONFIG["split_dataset_ratio"]),
         "--max_completion_length",
-        str(int(grpo_max_comp_input.value)),
+        str(PAPER_GRPO_CONFIG["max_completion_length"]),
         "--num_train_epochs",
-        str(int(grpo_epochs_input.value)),
+        str(PAPER_GRPO_CONFIG["num_train_epochs"]),
         "--per_device_train_batch_size",
         str(_bs),
         "--per_device_eval_batch_size",
         str(_bs),
         "--learning_rate",
-        grpo_lr_input.value.strip(),
+        PAPER_GRPO_CONFIG["learning_rate"],
         "--gradient_accumulation_steps",
-        str(int(grpo_grad_accum_input.value)),
+        str(_ga),
         "--save_strategy",
         "steps",
         "--eval_strategy",
         "steps",
         "--eval_steps",
-        "20",
+        str(PAPER_GRPO_CONFIG["eval_steps"]),
         "--save_steps",
-        "20",
+        str(PAPER_GRPO_CONFIG["save_steps"]),
         "--save_total_limit",
-        "3",
+        str(PAPER_GRPO_CONFIG["save_total_limit"]),
         "--logging_steps",
-        "10",
+        str(PAPER_GRPO_CONFIG["logging_steps"]),
         "--output_dir",
         str(grpo_output_root),
         "--warmup_ratio",
-        "0.05",
+        str(PAPER_GRPO_CONFIG["warmup_ratio"]),
         "--dataloader_num_workers",
-        "4",
+        str(PAPER_GRPO_CONFIG["dataloader_num_workers"]),
         "--num_generations",
         str(_num_gen),
         "--temperature",
-        str(float(grpo_temp_input.value)),
+        str(PAPER_GRPO_CONFIG["temperature"]),
         "--system",
         str(REPO_DIR / "scripts" / "prompt.txt"),
         "--log_completions",
@@ -682,11 +687,11 @@ def _(
         "--report_to",
         "none",
         "--num_iterations",
-        "1",
+        str(PAPER_GRPO_CONFIG["num_iterations"]),
         "--async_generate",
         "false",
         "--beta",
-        grpo_beta_input.value.strip(),
+        PAPER_GRPO_CONFIG["beta"],
     ]
     if use_hf_source.value:
         _cmd.extend(["--use_hf", "true"])
@@ -695,49 +700,45 @@ def _(
         "NPROC_PER_NODE": "1",
         "VLM_JUDGE_BASE_MODEL": judge_base_model_ref,
         "VLM_JUDGE_LORA": str(resolved_judge_dir),
-        "JUDGE_BATCH_SIZE": str(int(judge_batch_size_input.value)),
+        "JUDGE_BATCH_SIZE": str(int(judge_bs_input.value)),
     }
+
     mo.output.replace(
         mo.md(
-            f"🚀 Đang chạy **GRPO** (`epochs={int(grpo_epochs_input.value)}`, `lr={grpo_lr_input.value.strip()}`, "
-            f"`G={_num_gen}`, `ga={int(grpo_grad_accum_input.value)}`, Judge VLM=`{resolved_judge_dir.name}`)..."
+            f"🚀 Running **GRPO** (`epochs={PAPER_GRPO_CONFIG['num_train_epochs']}`, "
+            f"`lr={PAPER_GRPO_CONFIG['learning_rate']}`, `G={_num_gen}`, `bs={_bs}`, `ga={_ga}`, "
+            f"`judge={resolved_judge_dir.name}`)..."
         )
     )
     run_swift_command(
         _cmd,
         cwd=DATASET_DIR,
         extra_env=_grpo_env,
-        log_file=REPO_DIR / "output" / "logs" / "grpo.log",
+        log_file=REPO_DIR / "output" / "logs" / "grpo_paper.log",
     )
     grpo_elapsed_sec = round(time.time() - _t0, 1)
     grpo_checkpoint_dir = find_latest_checkpoint(grpo_output_root)
     if not grpo_checkpoint_dir:
-        raise RuntimeError(f"GRPO hoàn tất nhưng không tìm thấy checkpoint-* trong {grpo_output_root}")
+        raise RuntimeError(f"GRPO completed but no checkpoint-* directory was found in {grpo_output_root}")
 
     _meta = {
-        "stage": "grpo",
-        "base_model": "Qwen/Qwen3-VL-4B-Instruct",
+        **PAPER_GRPO_CONFIG,
+        "stage": "grpo_paper",
         "sft_adapter": str(resolved_sft_dir),
-        "judge_base_model": judge_base_model_ref,
+        "judge_base_model_resolved": judge_base_model_ref,
         "judge_adapter": str(resolved_judge_dir),
-        "dataset": "JayceonHo/MedVR-3K (grpo.jsonl)",
-        "epochs": int(grpo_epochs_input.value),
-        "learning_rate": grpo_lr_input.value.strip(),
-        "num_generations": _num_gen,
         "per_device_train_batch_size": _bs,
-        "gradient_accumulation_steps": int(grpo_grad_accum_input.value),
-        "max_completion_length": int(grpo_max_comp_input.value),
-        "temperature": float(grpo_temp_input.value),
-        "beta": grpo_beta_input.value.strip(),
-        "reward_weights": grpo_reward_weights_input.value.strip(),
-        "judge_batch_size": int(judge_batch_size_input.value),
+        "per_device_eval_batch_size": _bs,
+        "gradient_accumulation_steps": _ga,
+        "judge_batch_size": int(judge_bs_input.value),
+        "elapsed_sec": grpo_elapsed_sec,
     }
     (grpo_checkpoint_dir / "smart_med_training_config.json").write_text(
-        json.dumps(_meta, indent=2), encoding="utf-8"
+        json.dumps(_meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
     mo.md(
-        f"✅ **GRPO hoàn tất (`{grpo_elapsed_sec}s`)**\n"
+        f"✅ **GRPO completed (`{grpo_elapsed_sec}s`)**\n"
         f"- **Checkpoint:** `{grpo_checkpoint_dir}`"
     )
     return grpo_checkpoint_dir, grpo_elapsed_sec
@@ -745,6 +746,7 @@ def _(
 
 @app.cell
 def _(
+    PAPER_GRPO_CONFIG,
     grpo_checkpoint_dir,
     grpo_elapsed_sec,
     hf_grpo_repo,
@@ -762,25 +764,28 @@ def _(
 
     if push_to_hf.value:
         if not _token or not _un:
-            raise RuntimeError("Thiếu `HF_TOKEN` hoặc `HF_UN` (từ `.env` hoặc form) để push lên HuggingFace.")
+            raise RuntimeError("Missing `HF_TOKEN` or `HF_UN` (from `.env` or form) to push to HuggingFace.")
         _repo_id = _repo if "/" in _repo else f"{_un}/{_repo}"
-        mo.output.replace(mo.md(f"☁️ Đang upload GRPO LoRA lên `{_repo_id}` (public={not hf_private.value})..."))
+        mo.output.replace(
+            mo.md(f"☁️ Uploading GRPO LoRA to `{_repo_id}` (public={not hf_private.value})...")
+        )
         grpo_hf_url = push_folder_to_hf(
             grpo_checkpoint_dir,
             _repo_id,
             _token,
             bool(hf_private.value),
-            "Upload SMART-Med GRPO (Qwen3-VL-4B) LoRA checkpoint",
-            base_model_id="Qwen/Qwen3-VL-4B-Instruct",
+            "Upload SMART-Med GRPO (Qwen3-VL-4B-Instruct, Paper Hyperparameters) LoRA checkpoint",
+            base_model_id=PAPER_GRPO_CONFIG["base_model"],
         )
 
     mo.md(
-        f"## Tổng kết Bước 3/3: GRPO\n"
+        f"## Summary: GRPO Reinforcement Learning\n"
+        f"- **Base Model:** `{PAPER_GRPO_CONFIG['base_model']}`\n"
         f"- **Local Checkpoint:** `{grpo_checkpoint_dir}`\n"
-        f"- **Thời gian train:** `{grpo_elapsed_sec}s`\n"
+        f"- **Elapsed Time:** `{grpo_elapsed_sec}s`\n"
         f"- **Visibility:** `{'Private' if hf_private.value else 'Public'}`\n"
-        f"- **HuggingFace URL:** {grpo_hf_url or 'Chưa push'}\n\n"
-        f"👉 Dùng checkpoint này cho suy luận SMART-Med:\n"
+        f"- **HuggingFace URL:** {grpo_hf_url or 'Not pushed'}\n\n"
+        f"You can evaluate this GRPO checkpoint directly using `notebooks/sft/eval_sft_paper_molab.py` or:\n"
         f"```bash\npython src/smart_agent.py --dataset Slake --size 200 --repeat 5 --lora {grpo_checkpoint_dir}\n```"
     )
     return (grpo_hf_url,)

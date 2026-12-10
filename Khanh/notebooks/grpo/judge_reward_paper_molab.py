@@ -56,6 +56,8 @@ def _():
         torch.backends.cudnn.benchmark = True
 
     _possible_roots = [
+        *Path(__file__).resolve().parents,
+        Path.cwd() / "Khanh",
         Path.cwd(),
         Path("/marimo"),
         Path("/workspace"),

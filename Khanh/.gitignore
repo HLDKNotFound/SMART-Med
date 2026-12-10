@@ -16,11 +16,11 @@ __pycache__/
 .ruff_cache/
 
 # Datasets, Outputs, Logs & Model Weights
-SMART-Med/dataset/
-SMART-Med/outputs/
-SMART-Med/output/
-SMART-Med/log/
-SMART-Med/logs/
+/dataset/
+/outputs/
+/output/
+/log/
+/logs/
 *.safetensors
 *.bin
 *.pt

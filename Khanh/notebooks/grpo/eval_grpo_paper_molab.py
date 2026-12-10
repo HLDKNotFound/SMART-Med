@@ -56,6 +56,8 @@ def _():
         torch.backends.cudnn.benchmark = True
 
     _possible_roots = [
+        *Path(__file__).resolve().parents,
+        Path.cwd() / "Khanh",
         Path.cwd(),
         Path("/marimo"),
         Path("/workspace"),
@@ -111,6 +113,7 @@ def _():
     }
 
     BASE_MODEL_ID = "Qwen/Qwen3-VL-4B-Instruct"
+    JUDGE_BASE_MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
     MAX_SPECIALISTS = 3  # Paper Appendix A: maximum number of specialists = 3
 
     # Paper Benchmarks (display name -> local folder name in src/dataset.py)
@@ -121,50 +124,71 @@ def _():
         ("PMC-VQA", "PMC-VQA"),
     ]
 
-    # Exact baseline numbers from SMART-Med Paper (Table 1 & Table 4, Qwen3-VL-4B-Instruct)
+    # Exact baseline & target numbers from SMART-Med Paper (Tables 1, 2, 4)
     PAPER_REF = {
         ("Slake", "MC"): {
             "single_4b": (76.1, 1.4),
-            "dense_collab": (78.5, 0.3),
             "smart_med_pre_grpo": (76.7, 1.0),
-            "smart_med_post_grpo": (87.0, 0.5),
+            "moa_star": (85.6, 1.8),
+            "mdagent_star": (86.7, 0.9),
+            "smart_med_car": (85.5, 1.0),
+            "smart_med_star": (87.0, 0.5),
         },
         ("PathVQA", "MC"): {
             "single_4b": (64.6, 2.1),
-            "dense_collab": (66.7, 2.4),
             "smart_med_pre_grpo": (68.6, 1.3),
-            "smart_med_post_grpo": (77.0, 1.1),
+            "moa_star": (70.0, 1.4),
+            "mdagent_star": (75.3, 1.7),
+            "smart_med_car": (75.0, 0.9),
+            "smart_med_star": (77.0, 1.1),
         },
         ("VQA-RAD", "MC"): {
             "single_4b": (70.8, 1.8),
-            "dense_collab": (71.3, 2.2),
             "smart_med_pre_grpo": (72.5, 0.5),
-            "smart_med_post_grpo": (74.0, 1.6),
+            "moa_star": (75.5, 1.1),
+            "mdagent_star": (71.9, 2.1),
+            "smart_med_car": (73.1, 1.2),
+            "smart_med_star": (74.0, 1.6),
         },
         ("PMC-VQA", "MC"): {
             "single_4b": (35.3, 2.8),
-            "dense_collab": (50.1, 0.5),
             "smart_med_pre_grpo": (48.5, 2.1),
-            "smart_med_post_grpo": (72.5, 1.0),
+            "moa_star": (65.3, 0.6),
+            "mdagent_star": (67.7, 1.9),
+            "smart_med_car": (69.5, 1.1),
+            "smart_med_star": (72.5, 1.0),
         },
         ("Slake", "FF"): {
             "single_4b": (75.4, 0.8),
-            "dense_collab": (75.7, 2.8),
             "smart_med_pre_grpo": (78.2, 1.3),
-            "smart_med_post_grpo": (84.3, 2.5),
+            "moa_star": (79.0, 0.9),
+            "mdagent_star": (80.9, 0.8),
+            "smart_med_car": (82.2, 1.8),
+            "smart_med_star": (84.3, 2.5),
         },
         ("PathVQA", "FF"): {
             "single_4b": (44.3, 2.5),
-            "dense_collab": (51.2, 1.7),
             "smart_med_pre_grpo": (48.7, 0.2),
-            "smart_med_post_grpo": (58.5, 3.5),
+            "moa_star": (56.0, 0.4),
+            "mdagent_star": (50.5, 2.2),
+            "smart_med_car": (56.8, 1.2),
+            "smart_med_star": (58.5, 3.5),
         },
         ("VQA-RAD", "FF"): {
             "single_4b": (62.6, 4.2),
-            "dense_collab": (64.5, 1.7),
             "smart_med_pre_grpo": (64.1, 3.2),
-            "smart_med_post_grpo": (69.4, 3.7),
+            "moa_star": (61.3, 0.7),
+            "mdagent_star": (53.9, 5.0),
+            "smart_med_car": (68.7, 2.6),
+            "smart_med_star": (69.4, 3.7),
         },
+    }
+
+    # Paper Table 6: Routing & efficiency summary for SMART-Med*
+    PAPER_TABLE6_ROUTING = {
+        "MC_single_agent_pct": 85.5,
+        "FF_single_agent_pct": 78.5,
+        "avg_calls": 1.2,
     }
 
     # Paper Table 7 & Table 8: Pre-GRPO vs Post-GRPO calibration / certainty confusion
@@ -181,6 +205,12 @@ def _():
         "Correct + UNCERTAIN": 4.1,
         "Incorrect + CERTAIN (False-Certainty)": 8.6,
         "Incorrect + UNCERTAIN": 15.7,
+    }
+
+    # Paper Table 3: Reasoning Quality (1..5 scale)
+    PAPER_TABLE3_QUALITY = {
+        "SMART-Med (Pre-GRPO)": {"LC": 3.24, "FC": 2.96, "IA": 3.14, "Avg": 3.11},
+        "SMART-Med* (Post-GRPO)": {"LC": 3.55, "FC": 3.38, "IA": 3.57, "Avg": 3.50},
     }
 
     SYSTEM_PROMPT = (
@@ -213,9 +243,9 @@ Analyze the provided medical image and answer the following {answer_type} questi
 2. The `<answer>` tag MUST always contain a specific {answer_type} value, regardless of certainty level.
 """
 
-    def find_latest_sft_checkpoint(repo_dir: Path) -> Path | None:
-        """Locate the latest SFT LoRA checkpoint produced by sft_paper_molab.py."""
-        for root in (repo_dir / "output" / "sft_paper", repo_dir / "output" / "sft"):
+    def find_latest_grpo_checkpoint(repo_dir: Path) -> Path | None:
+        """Locate the latest GRPO LoRA checkpoint produced by grpo_paper_molab.py."""
+        for root in (repo_dir / "output" / "grpo_paper", repo_dir / "output" / "grpo"):
             if not root.exists():
                 continue
             ckpts = []
@@ -228,6 +258,13 @@ Analyze the provided medical image and answer the following {answer_type} questi
                 ckpts.sort(key=lambda x: (x[0], x[1]))
                 return ckpts[-1][2]
         return None
+
+    def _normalize_hf_repo_spec(spec: str) -> str:
+        clean = spec.strip()
+        m_url = re.match(r"^https?://huggingface\.co/([^/\s]+/[^/\s?#]+)", clean)
+        if m_url:
+            return m_url.group(1).rstrip("/")
+        return clean
 
     def resolve_lora_spec(spec: str, cache_root: Path, token: str) -> str | None:
         """Resolve local LoRA directory or download a HuggingFace LoRA adapter repo locally."""
@@ -249,10 +286,11 @@ Analyze the provided medical image and answer the following {answer_type} questi
                     return str(nested[-1][2])
                 return str(resolved)
 
-        target_dir = cache_root / clean.replace("/", "__")
+        repo_id = _normalize_hf_repo_spec(clean)
+        target_dir = cache_root / repo_id.replace("/", "__")
         target_dir.mkdir(parents=True, exist_ok=True)
         snapshot_download(
-            repo_id=clean,
+            repo_id=repo_id,
             repo_type="model",
             local_dir=str(target_dir),
             token=token or None,
@@ -285,10 +323,13 @@ Analyze the provided medical image and answer the following {answer_type} questi
         BENCHMARKS,
         ENV_DEFAULTS,
         Image,
+        JUDGE_BASE_MODEL_ID,
         MAX_SPECIALISTS,
         MultiAgentAggregation,
         MultiModalAgent,
         PAPER_REF,
+        PAPER_TABLE3_QUALITY,
+        PAPER_TABLE6_ROUTING,
         PAPER_TABLE8_POST_GRPO,
         PAPER_TABLE8_PRE_GRPO,
         Path,
@@ -297,7 +338,7 @@ Analyze the provided medical image and answer the following {answer_type} questi
         create_question,
         extract_answer,
         extract_new_answer,
-        find_latest_sft_checkpoint,
+        find_latest_grpo_checkpoint,
         gc,
         hf_hub_download,
         json,
@@ -305,13 +346,13 @@ Analyze the provided medical image and answer the following {answer_type} questi
         load_dataset,
         mo,
         normalize_mc_answer,
-        np,
         os,
         pd,
         re,
         resolve_lora_spec,
         smart_med_template,
         snapshot_download,
+        sys,
         time,
         torch,
         zipfile,
@@ -324,7 +365,7 @@ def _(
     BENCHMARKS,
     ENV_DEFAULTS,
     REPO_DIR,
-    find_latest_sft_checkpoint,
+    find_latest_grpo_checkpoint,
     mo,
     torch,
 ):
@@ -335,12 +376,9 @@ def _(
         else 0.0
     )
 
-    _local_ckpt = find_latest_sft_checkpoint(REPO_DIR)
-    _default_lora = (
-        str(_local_ckpt)
-        if _local_ckpt
-        else (f"{ENV_DEFAULTS['HF_UN']}/SMART-Med-Qwen3-VL-4B-SFT" if ENV_DEFAULTS["HF_UN"] else "")
-    )
+    _local_ckpt = find_latest_grpo_checkpoint(REPO_DIR)
+    _un_prefix = f"{ENV_DEFAULTS['HF_UN']}/" if ENV_DEFAULTS["HF_UN"] else ""
+    _default_lora = str(_local_ckpt) if _local_ckpt else f"{_un_prefix}SMART-Med-Qwen3-VL-4B-GRPO"
 
     hf_token_input = mo.ui.text(
         value=ENV_DEFAULTS["HF_TOKEN"],
@@ -350,15 +388,15 @@ def _(
     )
     lora_source_input = mo.ui.text(
         value=_default_lora,
-        label="SFT LoRA Adapter (HF repo ID or local checkpoint path; leave blank for zero-shot Pre-GRPO)",
-        placeholder="username/SMART-Med-Qwen3-VL-4B-SFT or ./output/sft_paper/.../checkpoint-xxx",
+        label="GRPO LoRA Adapter (HF repo ID/URL or local checkpoint path)",
+        placeholder="username/SMART-Med-Qwen3-VL-4B-GRPO or ./output/grpo_paper/.../checkpoint-xxx",
     )
     eval_mode_input = mo.ui.dropdown(
         options=[
-            "SMART-Med Selective Routing (Paper Method)",
-            "Single-Agent Direct (SFT Backbone Only)",
+            "SMART-Med* Selective Routing (Paper Method)",
+            "Single-Agent* Direct (GRPO Backbone Only)",
         ],
-        value="SMART-Med Selective Routing (Paper Method)",
+        value="SMART-Med* Selective Routing (Paper Method)",
         label="Evaluation Mode",
     )
     question_scope_input = mo.ui.dropdown(
@@ -414,25 +452,34 @@ def _(
         stop=128,
         value=32,
         step=4,
-        label="Judge Batch Size",
+        label="LLM Judge Batch Size",
     )
-    start_eval_btn = mo.ui.run_button(label="🚀 Run Paper Test Evaluation & Compare vs Pre-GRPO")
+    enable_reasoning_quality_eval = mo.ui.switch(
+        value=False,
+        label="Also Score Reasoning Quality (Table 3: LC/FC/IA via VLM Judge)",
+    )
+    vlm_judge_adapter_input = mo.ui.text(
+        value=f"{_un_prefix}SMART-Med-Qwen3-VL-2B-Judge",
+        label="VLM Judge LoRA (only used if Table 3 Reasoning Quality is enabled)",
+        placeholder="username/SMART-Med-Qwen3-VL-2B-Judge",
+    )
+    start_eval_btn = mo.ui.run_button(label="🚀 Run GRPO Paper Test Evaluation & Compare vs SMART-Med*")
 
     mo.vstack(
         [
             mo.md(
-                f"## SMART-Med — SFT Paper Test Evaluation (Pre-GRPO Comparison)\n"
+                f"## SMART-Med* — GRPO Paper Test Evaluation\n"
                 f"- **Backbone:** `{BASE_MODEL_ID}` | **GPU:** `{_gpu_name}` (`{_vram_gb} GB VRAM`)\n"
-                f"- **Protocol (Paper Sec 4.1 & Appendix A):** Evaluates **Multiple-Choice (MC)** accuracy and "
-                f"**Free-Form (FF)** semantic correctness across **Slake, PathVQA, VQA-RAD, PMC-VQA** "
-                f"(`5` independent repeats, `200` samples/repeat by default), and compares directly against "
-                f"Paper **Pre-GRPO** baselines (`Single Agent`, `Dense Collaboration`, `SMART-Med` zero-shot) "
-                f"plus `Table 8` certainty–correctness calibration."
+                f"- **Protocol (Paper Sec 4.1–4.3 & Appendix A–C):** Evaluates your GRPO-finetuned model on "
+                f"**Slake, PathVQA, VQA-RAD, PMC-VQA** (`MC` Accuracy & `FF` Semantic Correctness across `5` repeats) "
+                f"and compares directly against Paper **Table 1 / 2 / 4 (`SMART-Med*`)**, **Table 6 (Routing Efficiency)**, "
+                f"**Table 7 & 8 (False-Certainty Reduction)**, and optionally **Table 3 (Reasoning Quality)**."
             ),
             mo.hstack([hf_token_input, lora_source_input], wrap=True),
             mo.hstack([eval_mode_input, question_scope_input, datasets_selected], wrap=True),
             mo.hstack([sample_limit, repeat_count, batch_size_input], wrap=True),
             mo.hstack([enable_local_judge, judge_model_id, judge_batch_size], wrap=True),
+            mo.hstack([enable_reasoning_quality_eval, vlm_judge_adapter_input], wrap=True),
             start_eval_btn,
         ]
     )
@@ -440,6 +487,7 @@ def _(
         batch_size_input,
         datasets_selected,
         enable_local_judge,
+        enable_reasoning_quality_eval,
         eval_mode_input,
         hf_token_input,
         judge_batch_size,
@@ -449,6 +497,7 @@ def _(
         repeat_count,
         sample_limit,
         start_eval_btn,
+        vlm_judge_adapter_input,
     )
 
 
@@ -460,7 +509,6 @@ def _(
     datasets_selected,
     hf_hub_download,
     hf_token_input,
-    json,
     load_data,
     load_dataset,
     mo,
@@ -474,7 +522,7 @@ def _(
     _is_script = mo.app_meta().mode == "script"
     mo.stop(
         not _is_script and not start_eval_btn.value,
-        mo.md("⏳ Configure the SFT LoRA path and evaluation settings above, then click **🚀 Run Paper Test Evaluation & Compare vs Pre-GRPO**."),
+        mo.md("⏳ Configure the GRPO LoRA adapter and test settings above, then click **🚀 Run GRPO Paper Test Evaluation & Compare vs SMART-Med***."),
     )
     mo.stop(not datasets_selected.value, mo.md("⚠️ Please select at least one benchmark dataset."))
 
@@ -713,7 +761,7 @@ def _(
     _use_routing = "Selective Routing" in eval_mode_input.value
 
     with mo.status.spinner(
-        title=f"Loading {BASE_MODEL_ID}" + (f" + LoRA ({_lora_path})" if _lora_path else " (zero-shot)")
+        title=f"Loading {BASE_MODEL_ID}" + (f" + GRPO LoRA ({_lora_path})" if _lora_path else " (zero-shot)")
     ):
         _agent = MultiModalAgent(str(_model_dir), lora=_lora_path)
 
@@ -802,10 +850,10 @@ def _(
                 )
         return _outputs
 
-    _out_dir = REPO_DIR / "outputs" / "predictions" / "sft_eval"
+    _out_dir = REPO_DIR / "outputs" / "predictions" / "grpo_eval"
     _out_dir.mkdir(parents=True, exist_ok=True)
     _batch_size = max(1, int(batch_size_input.value))
-    _tag = "sft_paper" if _lora_path else "zeroshot_pre_grpo"
+    _tag = "grpo_paper" if _lora_path else "zeroshot"
 
     raw_parquet_map = {}
 
@@ -832,7 +880,7 @@ def _(
                     _init_resps = _run_batch_initial(_chunk, _prompts)
                     _batch_dt = time.time() - _t0
 
-                    for _idx_in_chunk, (_s, _init_resp) in enumerate(zip(_chunk, _init_resps)):
+                    for _s, _init_resp in zip(_chunk, _init_resps):
                         _q_t0 = time.time()
                         _init_ans, _cert = extract_new_answer(_init_resp, _s["answer_type"])
                         _cert_norm = str(_cert).strip().upper()
@@ -894,6 +942,7 @@ def _(
                                 "dataset": _ds_name,
                                 "task": _task,
                                 "answer_type": _s["answer_type"],
+                                "image_path": _s["image_path"],
                                 "lora_path": _lora_path or "zero-shot",
                                 "eval_mode": eval_mode_input.value,
                                 "question": _s["question"],
@@ -922,7 +971,7 @@ def _(
             pd.DataFrame(_rows).to_parquet(_pq_path, index=False, engine="pyarrow")
             raw_parquet_map[(_ds_name, _task)] = _pq_path
 
-    # Free VLM GPU memory before loading the local LLM judge
+    # Free VLM GPU memory before loading local judge models
     del _agent
     gc.collect()
     if torch.cuda.is_available():
@@ -939,23 +988,29 @@ def _(
 def _(
     AutoModelForCausalLM,
     AutoTokenizer,
+    JUDGE_BASE_MODEL_ID,
     PAPER_REF,
+    PAPER_TABLE3_QUALITY,
+    PAPER_TABLE6_ROUTING,
     PAPER_TABLE8_POST_GRPO,
     PAPER_TABLE8_PRE_GRPO,
     REPO_DIR,
     enable_local_judge,
+    enable_reasoning_quality_eval,
     gc,
     hf_token_input,
     json,
     judge_batch_size,
     judge_model_id,
     mo,
-    np,
     pd,
-    raw_parquet_map,
     re,
+    raw_parquet_map,
+    resolve_lora_spec,
     snapshot_download,
+    sys,
     torch,
+    vlm_judge_adapter_input,
 ):
     mo.stop(not raw_parquet_map, mo.md("No evaluation Parquet files available yet."))
 
@@ -979,6 +1034,7 @@ def _(
             return True, 1.0, _txt[:200]
         return False, 0.0, _txt[:200]
 
+    _token = hf_token_input.value.strip()
     _ff_items = [(k, p) for k, p in raw_parquet_map.items() if k[1] == "FF"]
     evaluated_parquet_map = dict(raw_parquet_map)
 
@@ -990,7 +1046,7 @@ def _(
                 snapshot_download(
                     repo_id=_j_id,
                     local_dir=str(_j_dir),
-                    token=hf_token_input.value.strip() or None,
+                    token=_token or None,
                 )
 
         with mo.status.spinner(title=f"Loading local LLM Judge {_j_id}..."):
@@ -1118,8 +1174,7 @@ def _(
             return f"{pair[0]:.1f} ± {pair[1]:.1f}" if pair else "N/A"
 
         _pre_grpo = _ref.get("smart_med_pre_grpo")
-        _single_4b = _ref.get("single_4b")
-        _post_grpo = _ref.get("smart_med_post_grpo")
+        _post_grpo = _ref.get("smart_med_star")
 
         comparison_rows.append(
             {
@@ -1128,14 +1183,14 @@ def _(
                 "Samples/Repeat": int(len(_df) / max(1, _df["repeat"].nunique())),
                 "Repeats": int(_df["repeat"].nunique()),
                 "Metric": "Accuracy" if _task == "MC" else ("Semantic Correctness" if _score_col == "judge_correct" else "Exact Match"),
-                "SFT Eval (%)": f"{_mean:.2f} ± {_std:.2f}",
-                "Paper Single-Agent 4B (%)": _fmt(_single_4b),
-                "Paper Dense Collab (Pre-GRPO %)": _fmt(_ref.get("dense_collab")),
+                "GRPO Eval (%)": f"{_mean:.2f} ± {_std:.2f}",
+                "Paper SMART-Med* (Target %)": _fmt(_post_grpo),
+                "Delta vs SMART-Med* (pts)": f"{_mean - _post_grpo[0]:+.2f}" if _post_grpo else "N/A",
                 "Paper SMART-Med (Pre-GRPO %)": _fmt(_pre_grpo),
-                "Delta vs Pre-GRPO (pts)": f"{_mean - _pre_grpo[0]:+.2f}" if _pre_grpo else "N/A",
-                "Delta vs Single-4B (pts)": f"{_mean - _single_4b[0]:+.2f}" if _single_4b else "N/A",
-                "Paper SMART-Med* (Post-GRPO Ref %)": _fmt(_post_grpo),
-                "Certain Rate (%)": f"{(_df['certainty'] == 'CERTAIN').mean() * 100:.1f}%",
+                "Gain vs Pre-GRPO (pts)": f"{_mean - _pre_grpo[0]:+.2f}" if _pre_grpo else "N/A",
+                "Paper CAR-Only (%)": _fmt(_ref.get("smart_med_car")),
+                "Paper MOA* / MDAgent* (%)": f"{_fmt(_ref.get('moa_star'))} / {_fmt(_ref.get('mdagent_star'))}",
+                "Single-Agent Rate (%)": f"{(_df['certainty'] == 'CERTAIN').mean() * 100:.1f}%",
                 "Collab Rate (%)": f"{_df['routed_to_collaboration'].mean() * 100:.1f}%",
                 "Avg Calls": round(float(_df["model_calls"].mean()), 2),
                 "Avg Time (s)": round(float(_df["latency_sec"].mean()), 2),
@@ -1144,16 +1199,16 @@ def _(
 
     comparison_df = pd.DataFrame(comparison_rows)
 
-    # Aggregate Certainty-Correctness Confusion Matrix (Paper Table 8 comparison)
     _combined = pd.concat(_all_dfs, ignore_index=True) if _all_dfs else pd.DataFrame()
     _confusion_rows = []
+    _routing_rows = []
     if len(_combined):
         _is_corr = (
             _combined["judge_correct"]
             if "judge_correct" in _combined.columns
             else _combined["exact_match"]
         ).fillna(_combined["exact_match"]).astype(int)
-        _is_cert = (_combined["certainty"].astype(str).str.upper() == "CERTAIN")
+        _is_cert = _combined["certainty"].astype(str).str.upper() == "CERTAIN"
 
         _cc = float(((_is_corr == 1) & _is_cert).mean() * 100.0)
         _cu = float(((_is_corr == 1) & (~_is_cert)).mean() * 100.0)
@@ -1164,56 +1219,149 @@ def _(
         _confusion_rows = [
             {
                 "Metric (Paper Table 7 & 8)": "Acc.@100% (Overall)",
-                "SFT Eval (%)": f"{_acc100:.1f}%",
-                "Paper Pre-GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Acc.@100%']:.1f}%",
-                "Paper Post-GRPO Ref (%)": f"{PAPER_TABLE8_POST_GRPO['Acc.@100%']:.1f}%",
+                "GRPO Eval (%)": f"{_acc100:.1f}%",
+                "Paper Before GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Acc.@100%']:.1f}%",
+                "Paper After GRPO (%)": f"{PAPER_TABLE8_POST_GRPO['Acc.@100%']:.1f}%",
             },
             {
                 "Metric (Paper Table 7 & 8)": "Correct + CERTAIN",
-                "SFT Eval (%)": f"{_cc:.1f}%",
-                "Paper Pre-GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Correct + CERTAIN']:.1f}%",
-                "Paper Post-GRPO Ref (%)": f"{PAPER_TABLE8_POST_GRPO['Correct + CERTAIN']:.1f}%",
+                "GRPO Eval (%)": f"{_cc:.1f}%",
+                "Paper Before GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Correct + CERTAIN']:.1f}%",
+                "Paper After GRPO (%)": f"{PAPER_TABLE8_POST_GRPO['Correct + CERTAIN']:.1f}%",
             },
             {
                 "Metric (Paper Table 7 & 8)": "Correct + UNCERTAIN",
-                "SFT Eval (%)": f"{_cu:.1f}%",
-                "Paper Pre-GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Correct + UNCERTAIN']:.1f}%",
-                "Paper Post-GRPO Ref (%)": f"{PAPER_TABLE8_POST_GRPO['Correct + UNCERTAIN']:.1f}%",
+                "GRPO Eval (%)": f"{_cu:.1f}%",
+                "Paper Before GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Correct + UNCERTAIN']:.1f}%",
+                "Paper After GRPO (%)": f"{PAPER_TABLE8_POST_GRPO['Correct + UNCERTAIN']:.1f}%",
             },
             {
                 "Metric (Paper Table 7 & 8)": "Incorrect + CERTAIN (False-Certainty)",
-                "SFT Eval (%)": f"{_ic:.1f}%",
-                "Paper Pre-GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Incorrect + CERTAIN (False-Certainty)']:.1f}%",
-                "Paper Post-GRPO Ref (%)": f"{PAPER_TABLE8_POST_GRPO['Incorrect + CERTAIN (False-Certainty)']:.1f}%",
+                "GRPO Eval (%)": f"{_ic:.1f}%",
+                "Paper Before GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Incorrect + CERTAIN (False-Certainty)']:.1f}%",
+                "Paper After GRPO (%)": f"{PAPER_TABLE8_POST_GRPO['Incorrect + CERTAIN (False-Certainty)']:.1f}%",
             },
             {
                 "Metric (Paper Table 7 & 8)": "Incorrect + UNCERTAIN",
-                "SFT Eval (%)": f"{_iu:.1f}%",
-                "Paper Pre-GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Incorrect + UNCERTAIN']:.1f}%",
-                "Paper Post-GRPO Ref (%)": f"{PAPER_TABLE8_POST_GRPO['Incorrect + UNCERTAIN']:.1f}%",
+                "GRPO Eval (%)": f"{_iu:.1f}%",
+                "Paper Before GRPO (%)": f"{PAPER_TABLE8_PRE_GRPO['Incorrect + UNCERTAIN']:.1f}%",
+                "Paper After GRPO (%)": f"{PAPER_TABLE8_POST_GRPO['Incorrect + UNCERTAIN']:.1f}%",
+            },
+        ]
+
+        _mc_df = _combined[_combined["task"] == "MC"]
+        _ff_df = _combined[_combined["task"] == "FF"]
+        _routing_rows = [
+            {
+                "Routing Metric (Paper Table 6)": "MC Single-Agent Rate (% CERTAIN)",
+                "GRPO Eval": f"{(_mc_df['certainty'] == 'CERTAIN').mean() * 100:.1f}%" if len(_mc_df) else "N/A",
+                "Paper SMART-Med*": f"{PAPER_TABLE6_ROUTING['MC_single_agent_pct']:.1f}%",
+            },
+            {
+                "Routing Metric (Paper Table 6)": "FF Single-Agent Rate (% CERTAIN)",
+                "GRPO Eval": f"{(_ff_df['certainty'] == 'CERTAIN').mean() * 100:.1f}%" if len(_ff_df) else "N/A",
+                "Paper SMART-Med*": f"{PAPER_TABLE6_ROUTING['FF_single_agent_pct']:.1f}%",
+            },
+            {
+                "Routing Metric (Paper Table 6)": "Average Model Calls / Query",
+                "GRPO Eval": f"{_combined['model_calls'].mean():.2f}",
+                "Paper SMART-Med*": f"{PAPER_TABLE6_ROUTING['avg_calls']:.1f}",
             },
         ]
 
     confusion_df = pd.DataFrame(_confusion_rows)
-    _summary_csv = REPO_DIR / "outputs" / "predictions" / "sft_eval" / "sft_eval_vs_pre_grpo_summary.csv"
+    routing_df = pd.DataFrame(_routing_rows)
+
+    # Optional Table 3 Reasoning Quality Evaluation (LC / FC / IA via VLMJudgeScorer)
+    _quality_rows = []
+    if enable_reasoning_quality_eval.value and len(_combined):
+        _src_dir = str(REPO_DIR / "src")
+        if _src_dir not in sys.path:
+            sys.path.insert(0, _src_dir)
+        from vlm_reward import VLMJudgeScorer
+
+        _vlm_cache = REPO_DIR / "models" / "lora_cache"
+        _vlm_judge_lora = resolve_lora_spec(vlm_judge_adapter_input.value, _vlm_cache, _token)
+        _local_2b = REPO_DIR / "artifacts" / "Qwen3-VL-2B-Instruct"
+        if not (_local_2b / "config.json").exists():
+            with mo.status.spinner(title=f"Downloading {JUDGE_BASE_MODEL_ID} for Table 3 quality check..."):
+                snapshot_download(
+                    repo_id=JUDGE_BASE_MODEL_ID,
+                    local_dir=str(_local_2b),
+                    token=_token or None,
+                )
+
+        _sample_q = _combined[_combined["repeat"] == 0].head(100)
+        with mo.status.spinner(title=f"Scoring Reasoning Quality (LC/FC/IA) on {len(_sample_q)} samples..."):
+            _scorer = VLMJudgeScorer(
+                lora=_vlm_judge_lora,
+                base=str(_local_2b),
+                verbose=False,
+            )
+            _lcs, _fcs, _ias = [], [], []
+            for _, _row in _sample_q.iterrows():
+                _res = _scorer.score(_row["question"], _row["initial_response"], _row["image_path"])
+                if _res["scorable"] and _res["dims"]:
+                    _lcs.append(_res["dims"][0])
+                    _fcs.append(_res["dims"][1])
+                    _ias.append(_res["dims"][2])
+            del _scorer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        if _lcs:
+            _lc_m = sum(_lcs) / len(_lcs)
+            _fc_m = sum(_fcs) / len(_fcs)
+            _ia_m = sum(_ias) / len(_ias)
+            _avg_m = (_lc_m + _fc_m + _ia_m) / 3.0
+            _quality_rows = [
+                {
+                    "Method (Paper Table 3)": "GRPO Eval (VLM Judge)",
+                    "LC": round(_lc_m, 2),
+                    "FC": round(_fc_m, 2),
+                    "IA": round(_ia_m, 2),
+                    "Avg": round(_avg_m, 2),
+                },
+                {
+                    "Method (Paper Table 3)": "Paper SMART-Med (Pre-GRPO)",
+                    **PAPER_TABLE3_QUALITY["SMART-Med (Pre-GRPO)"],
+                },
+                {
+                    "Method (Paper Table 3)": "Paper SMART-Med* (Post-GRPO)",
+                    **PAPER_TABLE3_QUALITY["SMART-Med* (Post-GRPO)"],
+                },
+            ]
+
+    quality_df = pd.DataFrame(_quality_rows)
+    _summary_csv = REPO_DIR / "outputs" / "predictions" / "grpo_eval" / "grpo_eval_vs_paper_summary.csv"
     comparison_df.to_csv(_summary_csv, index=False)
 
-    mo.vstack(
-        [
-            mo.md("### Benchmark Results vs. Paper Pre-GRPO Baselines (Table 1 & Table 4)"),
-            mo.ui.table(comparison_df),
-            mo.md("### Certainty–Correctness Calibration vs. Paper Pre-GRPO (Table 7 & Table 8)"),
-            mo.ui.table(confusion_df),
-        ]
-    )
-    return comparison_df, confusion_df, evaluated_parquet_map
+    _views = [
+        mo.md("### Benchmark Results vs. Paper SMART-Med* & Baselines (Tables 1, 2, 4)"),
+        mo.ui.table(comparison_df),
+        mo.md("### Routing & Efficiency vs. Paper Table 6"),
+        mo.ui.table(routing_df),
+        mo.md("### Certainty–Correctness Calibration vs. Paper Tables 7 & 8"),
+        mo.ui.table(confusion_df),
+    ]
+    if len(quality_df):
+        _views.extend(
+            [
+                mo.md("### Reasoning Quality Comparison vs. Paper Table 3"),
+                mo.ui.table(quality_df),
+            ]
+        )
+
+    mo.vstack(_views)
+    return comparison_df, confusion_df, evaluated_parquet_map, quality_df, routing_df
 
 
 @app.cell
 def _(REPO_DIR, comparison_df, evaluated_parquet_map, mo):
     mo.stop(not evaluated_parquet_map, mo.md("No evaluation files available for download."))
 
-    _summary_csv = REPO_DIR / "outputs" / "predictions" / "sft_eval" / "sft_eval_vs_pre_grpo_summary.csv"
+    _summary_csv = REPO_DIR / "outputs" / "predictions" / "grpo_eval" / "grpo_eval_vs_paper_summary.csv"
     _buttons = []
     if _summary_csv.exists():
         _buttons.append(
@@ -1237,7 +1385,7 @@ def _(REPO_DIR, comparison_df, evaluated_parquet_map, mo):
 
     mo.vstack(
         [
-            mo.md(f"### Export Evaluation Artifacts (`{len(comparison_df)}` benchmark tasks)"),
+            mo.md(f"### Export GRPO Evaluation Artifacts (`{len(comparison_df)}` benchmark tasks)"),
             mo.hstack(_buttons, wrap=True),
         ]
     )

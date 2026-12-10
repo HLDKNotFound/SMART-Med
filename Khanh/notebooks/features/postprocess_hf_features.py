@@ -557,16 +557,17 @@ def export_dataset(
 
 
 def main() -> None:
+    project_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description="Post-process HF medical features and optionally re-upload.")
     parser.add_argument("--repo-id", default="", help="HF dataset repo ID (defaults to .env HF_REPO_ID).")
     parser.add_argument("--min-freq", type=int, default=6, help="Minimum train frequency to keep a class (default: 6).")
-    parser.add_argument("--raw-dir", default="SMART-Med/outputs/cache/hf_raw_cache", help="Local cache dir for HF download.")
-    parser.add_argument("--out-dir", default="SMART-Med/outputs/features/extracted_features_postprocessed", help="Output dir.")
+    parser.add_argument("--raw-dir", default=str(project_root / "outputs/cache/hf_raw_cache"), help="Local cache dir for HF download.")
+    parser.add_argument("--out-dir", default=str(project_root / "outputs/features/extracted_features_postprocessed"), help="Output dir.")
     parser.add_argument("--upload", action="store_true", help="Overwrite HF repo with post-processed folder.")
     parser.add_argument("--private", action="store_true", default=True, help="Keep HF repo private if created.")
     args = parser.parse_args()
 
-    for env_path in (Path(".env"), Path("SMART-Med/.env")):
+    for env_path in (project_root / ".env", project_root.parent / ".env", Path(".env")):
         if env_path.exists():
             load_dotenv(env_path, override=False)
 

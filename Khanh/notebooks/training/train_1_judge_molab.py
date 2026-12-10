@@ -35,12 +35,12 @@ def _():
     os.environ.setdefault("VIDEO_MAX_TOKEN_NUM", "128")
     os.environ.setdefault("FPS_MAX_FRAMES", "16")
 
+    import gc
     import json
     import re
     import subprocess
     import sys
     import time
-    from collections import Counter
     from pathlib import Path
 
     import marimo as mo
@@ -55,6 +55,8 @@ def _():
         torch.backends.cudnn.benchmark = True
 
     _possible_roots = [
+        *Path(__file__).resolve().parents,
+        Path.cwd() / "Khanh",
         Path.cwd(),
         Path("/marimo"),
         Path("/workspace"),
@@ -267,100 +269,20 @@ def _():
         )
         return f"https://huggingface.co/{repo_id}"
 
-    def _extract_difficulty(row: dict) -> int:
-        qe = row.get("quality_eval") or {}
-        d = qe.get("difficulty")
-        if d is None:
-            d = (qe.get("scores_raw") or {}).get("difficulty")
-        try:
-            return int(d) if d is not None else 2
-        except (TypeError, ValueError):
-            return 2
-
-    def _load_sorted_jsonl(path: Path) -> tuple[list[dict], dict[int, int]]:
-        rows = []
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    rows.append(json.loads(line))
-        rows.sort(key=_extract_difficulty)
-        dist = dict(sorted(Counter(_extract_difficulty(r) for r in rows).items()))
-        return rows, dist
-
-    def _write_jsonl(path: Path, rows: list[dict]) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        return path
-
-    def prepare_curriculum_files(dataset_dir: Path, strategy: str, easy_max_diff: int) -> dict:
-        """Prepare difficulty-ordered curriculum datasets inside dataset_dir/_curriculum_cache."""
-        cache_dir = dataset_dir / "_curriculum_cache"
-        sft_rows, sft_dist = _load_sorted_jsonl(dataset_dir / "sft.jsonl")
-        ans_path = dataset_dir / "sft_answer.jsonl"
-        ans_rows, ans_dist = _load_sorted_jsonl(ans_path) if ans_path.exists() else ([], {})
-
-        if "Easy->Full" in strategy:
-            p1_rows = [r for r in sft_rows if _extract_difficulty(r) <= easy_max_diff]
-            p2_rows = sft_rows
-            p1_file = _write_jsonl(cache_dir / "sft_phase1_easy.jsonl", p1_rows)
-            p2_file = _write_jsonl(cache_dir / "sft_phase2_full_sorted.jsonl", p2_rows)
-            phases = [
-                {"name": f"Phase 1 (Easy diff<={easy_max_diff})", "path": p1_file, "count": len(p1_rows), "shuffle": False},
-                {"name": "Phase 2 (Full Curriculum sorted 0->5)", "path": p2_file, "count": len(p2_rows), "shuffle": False},
-            ]
-        elif "Easy->Hard" in strategy:
-            p1_rows = [r for r in sft_rows if _extract_difficulty(r) <= easy_max_diff]
-            p2_rows = [r for r in sft_rows if _extract_difficulty(r) > easy_max_diff]
-            if not p2_rows:
-                p2_rows = sft_rows
-            p1_file = _write_jsonl(cache_dir / "sft_phase1_easy.jsonl", p1_rows)
-            p2_file = _write_jsonl(cache_dir / "sft_phase2_hard.jsonl", p2_rows)
-            phases = [
-                {"name": f"Phase 1 (Easy diff<={easy_max_diff})", "path": p1_file, "count": len(p1_rows), "shuffle": False},
-                {"name": f"Phase 2 (Hard diff>{easy_max_diff})", "path": p2_file, "count": len(p2_rows), "shuffle": False},
-            ]
-        elif "Answer->Reasoning" in strategy:
-            if not ans_rows:
-                raise FileNotFoundError(f"Không tìm thấy {ans_path} cho chế độ Answer->Reasoning.")
-            p1_file = _write_jsonl(cache_dir / "sft_phase1_answer_sorted.jsonl", ans_rows)
-            p2_file = _write_jsonl(cache_dir / "sft_phase2_reason_sorted.jsonl", sft_rows)
-            phases = [
-                {"name": "Phase 1 (Answer-Only Curriculum)", "path": p1_file, "count": len(ans_rows), "shuffle": False},
-                {"name": "Phase 2 (Full Reasoning Curriculum)", "path": p2_file, "count": len(sft_rows), "shuffle": False},
-            ]
-        elif "Single-Phase" in strategy:
-            p1_file = _write_jsonl(cache_dir / "sft_sorted_ascending.jsonl", sft_rows)
-            phases = [
-                {"name": "Single Phase (Sorted diff 0->5)", "path": p1_file, "count": len(sft_rows), "shuffle": False},
-            ]
-        else:
-            phases = [
-                {"name": "Standard sft.sh (Shuffled)", "path": dataset_dir / "sft.jsonl", "count": len(sft_rows), "shuffle": True},
-            ]
-
-        return {
-            "sft_count": len(sft_rows),
-            "sft_dist": sft_dist,
-            "ans_count": len(ans_rows),
-            "ans_dist": ans_dist,
-            "phases": phases,
-        }
-
     return (
         ENV_DEFAULTS,
         Path,
         REPO_DIR,
         find_latest_checkpoint,
+        gc,
         json,
         mo,
         os,
         pd,
-        prepare_curriculum_files,
         push_folder_to_hf,
         run_swift_command,
         snapshot_download,
+        sys,
         time,
         torch,
     )
@@ -380,16 +302,13 @@ def _(ENV_DEFAULTS, mo, torch):
         else "Không tìm thấy `.env` — vui lòng nhập `HF_TOKEN` và `HF_UN` bên dưới"
     )
 
-    curriculum_strategy = mo.ui.dropdown(
+    preset_mode = mo.ui.dropdown(
         options=[
-            "Paper Curriculum: Easy->Full (sft.jsonl sorted, 2 phases) - Recommended",
-            "Paper Curriculum: Easy->Hard Only (diff<=2 then diff>2, 2 phases)",
-            "Repo Curriculum: Answer->Reasoning (sft_answer.jsonl -> sft.jsonl, 2 phases)",
-            "Single-Phase Difficulty-Sorted (sft.jsonl sorted 0->5, no shuffle)",
-            "Standard scripts/sft.sh (sft.jsonl shuffled, 1 phase)",
+            "Paper Appendix A (10 epochs - Recommended)",
+            "Official Repo scripts/sft_judge.sh (5 epochs)",
         ],
-        value="Paper Curriculum: Easy->Full (sft.jsonl sorted, 2 phases) - Recommended",
-        label="Chiến lược Curriculum Learning (Paper Appendix A)",
+        value="Paper Appendix A (10 epochs - Recommended)",
+        label="Preset Pipeline",
     )
 
     hf_token_input = mo.ui.text(
@@ -403,103 +322,100 @@ def _(ENV_DEFAULTS, mo, torch):
         label="HF_UN (HuggingFace Username)",
         placeholder="username",
     )
-    hf_sft_repo = mo.ui.text(
-        value="SMART-Med-Qwen3-VL-4B-SFT",
-        label="Tên repo SFT trên HF",
+    hf_judge_repo = mo.ui.text(
+        value="SMART-Med-Qwen3-VL-2B-Judge",
+        label="Tên repo Judge VLM trên HF",
     )
     hf_private = mo.ui.switch(value=False, label="Private HF Repo (Tắt = Public)")
     use_hf_source = mo.ui.switch(value=True, label="Tải base model từ HuggingFace (--use_hf true)")
     push_to_hf = mo.ui.switch(value=True, label="Tự động Push Public lên HuggingFace")
+    run_sanity_eval = mo.ui.switch(value=True, label="Kiểm tra Judge VLM (MedVLMReward) sau khi train")
 
     lora_rank_input = mo.ui.number(start=4, stop=128, value=16, step=4, label="LoRA Rank (Paper: 16)")
     lora_alpha_input = mo.ui.number(start=8, stop=256, value=32, step=8, label="LoRA Alpha (Paper: 32)")
-    sft_total_epochs = mo.ui.number(start=1, stop=20, value=5, step=1, label="Tổng SFT Epochs (Paper: 5)")
-    sft_phase1_epochs = mo.ui.number(
+    judge_lr_input = mo.ui.text(value="1e-4", label="Learning Rate (1e-4)")
+    judge_bs_input = mo.ui.number(
         start=1,
-        stop=10,
-        value=3,
+        stop=32,
+        value=8,
         step=1,
-        label="Phase 1 Epochs (nếu 2 phases; Phase 2 = Tổng - Phase 1)",
+        label="Per-Device Batch Size (96GB: 8)",
     )
-    easy_max_diff_input = mo.ui.number(
+    judge_grad_accum_input = mo.ui.number(
         start=1,
-        stop=4,
-        value=2,
+        stop=64,
+        value=6,
         step=1,
-        label="Ngưỡng Difficulty Phase 1 (<= N)",
+        label="Grad Accum (Eff BS = 48)",
     )
-    sft_lr_input = mo.ui.text(value="1e-4", label="Learning Rate (Paper: 1e-4)")
-    sft_bs_input = mo.ui.number(start=1, stop=32, value=4, step=1, label="Per-Device Batch Size (96GB: 4)")
-    sft_grad_accum_input = mo.ui.number(start=1, stop=64, value=12, step=1, label="Grad Accum (Eff BS = 48)")
 
-    start_sft_btn = mo.ui.run_button(label="🚀 2/3 Finetune SFT (Qwen3-VL-4B) & Push Public HF")
+    start_judge_btn = mo.ui.run_button(label="🚀 1/3 Finetune Judgment VLM (Qwen3-VL-2B) & Push Public HF")
 
     mo.vstack(
         [
             mo.md(
-                f"## SMART-Med — Bước 2/3: SFT với Curriculum Learning (`Qwen3-VL-4B-Instruct`)\n"
+                f"## SMART-Med — Bước 1/3: Finetune Judgment VLM (`Qwen3-VL-2B-Instruct`)\n"
                 f"- **GPU:** `{_gpu_name}` (`{_vram_gb} GB VRAM` — tối ưu cho 1x RTX PRO 6000 Blackwell 96GB)\n"
                 f"- **Env:** {_env_status}\n"
-                f"- **Paper Pipeline (Appendix A):** LoRA `all-linear` (`r=16, alpha=32`), `lr=1e-4`, tổng **5 epochs**, "
-                f"huấn luyện theo **Curriculum Learning** từ mẫu độ khó thấp (`difficulty` 0→2) đến mẫu khó hơn (`difficulty` 3→5)."
+                f"- **Paper Pipeline (Appendix A):** Fine-tune `Qwen3-VL-2B-Instruct` trên `MedVR-3K/judge.jsonl` "
+                f"(Logic Consistency, Factual Correctness, Image Alignment) bằng LoRA `all-linear` trong **10 epochs**, "
+                f"sau đó đóng băng làm Reward Model cho bước GRPO."
             ),
-            curriculum_strategy,
+            preset_mode,
             mo.md("### Cấu hình HuggingFace (.env — Public Repo)"),
-            mo.hstack([hf_token_input, hf_un_input, hf_sft_repo], wrap=True),
-            mo.hstack([hf_private, use_hf_source, push_to_hf], wrap=True),
-            mo.md("### Hyperparameters (LoRA & SFT Curriculum)"),
+            mo.hstack([hf_token_input, hf_un_input, hf_judge_repo], wrap=True),
+            mo.hstack([hf_private, use_hf_source, push_to_hf, run_sanity_eval], wrap=True),
+            mo.md("### Hyperparameters (LoRA & Judge SFT)"),
             mo.hstack(
                 [
                     lora_rank_input,
                     lora_alpha_input,
-                    sft_total_epochs,
-                    sft_phase1_epochs,
-                    easy_max_diff_input,
-                    sft_lr_input,
-                    sft_bs_input,
-                    sft_grad_accum_input,
+                    judge_lr_input,
+                    judge_bs_input,
+                    judge_grad_accum_input,
                 ],
                 wrap=True,
             ),
-            start_sft_btn,
+            start_judge_btn,
         ]
     )
     return (
-        curriculum_strategy,
-        easy_max_diff_input,
+        hf_judge_repo,
         hf_private,
-        hf_sft_repo,
         hf_token_input,
         hf_un_input,
+        judge_bs_input,
+        judge_grad_accum_input,
+        judge_lr_input,
         lora_alpha_input,
         lora_rank_input,
+        preset_mode,
         push_to_hf,
-        sft_bs_input,
-        sft_grad_accum_input,
-        sft_lr_input,
-        sft_phase1_epochs,
-        sft_total_epochs,
-        start_sft_btn,
+        run_sanity_eval,
+        start_judge_btn,
         use_hf_source,
     )
 
 
 @app.cell
-def _(
-    REPO_DIR,
-    curriculum_strategy,
-    easy_max_diff_input,
-    hf_token_input,
-    mo,
-    os,
-    pd,
-    prepare_curriculum_files,
-    snapshot_download,
-    start_sft_btn,
-):
+def _(mo, preset_mode):
+    _is_paper = "Paper" in preset_mode.value
+    judge_epochs_input = mo.ui.number(
+        start=1,
+        stop=30,
+        value=10 if _is_paper else 5,
+        step=1,
+        label="Judge Epochs (Paper Appendix A: 10, sft_judge.sh: 5)",
+    )
+    judge_epochs_input
+    return (judge_epochs_input,)
+
+
+@app.cell
+def _(hf_token_input, mo, os, snapshot_download, start_judge_btn, REPO_DIR):
     mo.stop(
-        not start_sft_btn.value,
-        mo.md("⏳ Cấu hình Curriculum Learning ở trên rồi nhấn **🚀 2/3 Finetune SFT (Qwen3-VL-4B) & Push Public HF**."),
+        not start_judge_btn.value,
+        mo.md("⏳ Kiểm tra cấu hình ở trên rồi nhấn **🚀 1/3 Finetune Judgment VLM (Qwen3-VL-2B) & Push Public HF**."),
     )
 
     if hf_token_input.value.strip():
@@ -509,7 +425,7 @@ def _(
     DATASET_DIR = REPO_DIR / "dataset" / "MedVR-3K"
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
 
-    _required = ["sft.jsonl", "sft_answer.jsonl", "imgs"]
+    _required = ["judge.jsonl", "imgs"]
     _missing = [f for f in _required if not (DATASET_DIR / f).exists()]
     if _missing:
         mo.output.replace(mo.md(f"📥 Đang tải `JayceonHo/MedVR-3K` (thiếu: `{_missing}`)..."))
@@ -520,251 +436,280 @@ def _(
             token=hf_token_input.value.strip() or None,
         )
 
-    curriculum_plan = prepare_curriculum_files(
-        DATASET_DIR,
-        curriculum_strategy.value,
-        int(easy_max_diff_input.value),
-    )
-    _phase_df = pd.DataFrame(
-        [
-            {
-                "Phase": p["name"],
-                "Samples": p["count"],
-                "Shuffle": p["shuffle"],
-                "File": str(p["path"].relative_to(DATASET_DIR)),
-            }
-            for p in curriculum_plan["phases"]
-        ]
-    )
+    _judge_path = DATASET_DIR / "judge.jsonl"
+    with open(_judge_path, "r", encoding="utf-8") as _f:
+        _judge_count = sum(1 for _ in _f)
 
-    mo.vstack(
-        [
-            mo.md(
-                f"✅ **Đã chuẩn bị Curriculum SFT từ `MedVR-3K`**\n"
-                f"- `sft.jsonl`: `{curriculum_plan['sft_count']}` mẫu — phân bố `difficulty`: `{curriculum_plan['sft_dist']}`\n"
-                f"- `sft_answer.jsonl`: `{curriculum_plan['ans_count']}` mẫu — phân bố `difficulty`: `{curriculum_plan['ans_dist']}`"
-            ),
-            mo.ui.table(_phase_df),
-        ]
+    mo.md(
+        f"✅ **Dataset Judge sẵn sàng tại `{_judge_path}`**\n"
+        f"- Tổng số mẫu `judge.jsonl`: `{_judge_count}`\n"
+        f"- File kiểm thử mẫu `judge_example.jsonl`: `{(DATASET_DIR / 'judge_example.jsonl').exists()}`"
     )
-    return DATASET_DIR, curriculum_plan
+    return (DATASET_DIR,)
 
 
 @app.cell
 def _(
     DATASET_DIR,
     REPO_DIR,
-    curriculum_plan,
-    curriculum_strategy,
     find_latest_checkpoint,
     json,
+    judge_bs_input,
+    judge_epochs_input,
+    judge_grad_accum_input,
+    judge_lr_input,
     lora_alpha_input,
     lora_rank_input,
     mo,
-    pd,
     run_swift_command,
-    sft_bs_input,
-    sft_grad_accum_input,
-    sft_lr_input,
-    sft_phase1_epochs,
-    sft_total_epochs,
     time,
     use_hf_source,
 ):
-    _phases = curriculum_plan["phases"]
-    _total_ep = int(sft_total_epochs.value)
-    if len(_phases) == 2:
-        _p1_ep = min(int(sft_phase1_epochs.value), max(1, _total_ep - 1))
-        _p2_ep = max(1, _total_ep - _p1_ep)
-        _phase_epochs = [_p1_ep, _p2_ep]
-    else:
-        _phase_epochs = [_total_ep]
+    judge_output_root = REPO_DIR / "output" / "judge"
+    _t0 = time.time()
+    _bs = int(judge_bs_input.value)
+    _ga = int(judge_grad_accum_input.value)
 
-    _bs = int(sft_bs_input.value)
-    _ga = int(sft_grad_accum_input.value)
-    _prev_ckpt = None
-    _phase_logs = []
-    _t_all = time.time()
+    _cmd = [
+        "swift",
+        "sft",
+        "--model",
+        "Qwen/Qwen3-VL-2B-Instruct",
+        "--dataset",
+        "./judge.jsonl",
+        "--load_from_cache_file",
+        "true",
+        "--output_dir",
+        str(judge_output_root),
+        "--split_dataset_ratio",
+        "0.1",
+        "--tuner_type",
+        "lora",
+        "--torch_dtype",
+        "bfloat16",
+        "--num_train_epochs",
+        str(int(judge_epochs_input.value)),
+        "--per_device_train_batch_size",
+        str(_bs),
+        "--per_device_eval_batch_size",
+        str(max(6, _bs)),
+        "--attn_impl",
+        "sdpa",
+        "--padding_free",
+        "false",
+        "--learning_rate",
+        judge_lr_input.value.strip(),
+        "--lora_rank",
+        str(int(lora_rank_input.value)),
+        "--lora_alpha",
+        str(int(lora_alpha_input.value)),
+        "--target_modules",
+        "all-linear",
+        "--freeze_vit",
+        "true",
+        "--freeze_aligner",
+        "true",
+        "--packing",
+        "false",
+        "--gradient_checkpointing",
+        "true",
+        "--vit_gradient_checkpointing",
+        "false",
+        "--gradient_accumulation_steps",
+        str(_ga),
+        "--eval_steps",
+        "20",
+        "--save_steps",
+        "20",
+        "--save_total_limit",
+        "3",
+        "--logging_steps",
+        "10",
+        "--max_length",
+        "4096",
+        "--warmup_ratio",
+        "0.05",
+        "--dataset_num_proc",
+        "4",
+        "--dataloader_num_workers",
+        "4",
+    ]
+    if use_hf_source.value:
+        _cmd.extend(["--use_hf", "true"])
 
-    for _idx, (_phase, _ep) in enumerate(zip(_phases, _phase_epochs), start=1):
-        _t0 = time.time()
-        _out_dir = REPO_DIR / "output" / "sft" / f"phase_{_idx}"
-        _rel_ds = f"./{_phase['path'].relative_to(DATASET_DIR)}"
-        _cmd = [
-            "swift",
-            "sft",
-            "--model",
-            "Qwen/Qwen3-VL-4B-Instruct",
-            "--dataset",
-            _rel_ds,
-            "--load_from_cache_file",
-            "false",
-            "--output_dir",
-            str(_out_dir),
-            "--split_dataset_ratio",
-            "0.05",
-            "--tuner_type",
-            "lora",
-            "--torch_dtype",
-            "bfloat16",
-            "--num_train_epochs",
-            str(_ep),
-            "--per_device_train_batch_size",
-            str(_bs),
-            "--per_device_eval_batch_size",
-            str(max(4, _bs)),
-            "--attn_impl",
-            "sdpa",
-            "--padding_free",
-            "false",
-            "--learning_rate",
-            sft_lr_input.value.strip(),
-            "--lora_rank",
-            str(int(lora_rank_input.value)),
-            "--lora_alpha",
-            str(int(lora_alpha_input.value)),
-            "--target_modules",
-            "all-linear",
-            "--freeze_vit",
-            "true",
-            "--freeze_aligner",
-            "true",
-            "--packing",
-            "false",
-            "--gradient_checkpointing",
-            "true",
-            "--vit_gradient_checkpointing",
-            "false",
-            "--gradient_accumulation_steps",
-            str(_ga),
-            "--eval_steps",
-            "20",
-            "--save_steps",
-            "20",
-            "--save_total_limit",
-            "3",
-            "--logging_steps",
-            "10",
-            "--max_length",
-            "4096",
-            "--warmup_ratio",
-            "0.05",
-            "--dataset_num_proc",
-            "4",
-            "--dataloader_num_workers",
-            "4",
-        ]
-        if not _phase["shuffle"]:
-            _cmd.extend(["--dataset_shuffle", "false", "--train_dataloader_shuffle", "false"])
-        if _prev_ckpt is not None:
-            _cmd.extend(
-                [
-                    "--resume_from_checkpoint",
-                    str(_prev_ckpt),
-                    "--resume_only_model",
-                    "true",
-                    "--ignore_data_skip",
-                    "true",
-                ]
-            )
-        if use_hf_source.value:
-            _cmd.extend(["--use_hf", "true"])
-
-        mo.output.replace(
-            mo.md(
-                f"🚀 Đang chạy SFT **{_phase['name']}** (`{_phase['count']}` mẫu, `{_ep}` epochs, `eff_bs={_bs * _ga}`)..."
-            )
+    mo.output.replace(
+        mo.md(
+            f"🚀 Đang finetune **Judgment VLM** (`Qwen/Qwen3-VL-2B-Instruct`, "
+            f"`epochs={int(judge_epochs_input.value)}`, `eff_bs={_bs * _ga}`)..."
         )
-        run_swift_command(
-            _cmd,
-            cwd=DATASET_DIR,
-            extra_env={"NPROC_PER_NODE": "1"},
-            log_file=REPO_DIR / "output" / "logs" / f"sft_phase_{_idx}.log",
-        )
-        _ckpt = find_latest_checkpoint(_out_dir)
-        if not _ckpt:
-            raise RuntimeError(f"SFT Phase {_idx} hoàn tất nhưng không tìm thấy checkpoint-* trong {_out_dir}")
-        _prev_ckpt = _ckpt
-        _phase_logs.append(
-            {
-                "Phase": _phase["name"],
-                "Epochs": _ep,
-                "Samples": _phase["count"],
-                "Time (s)": round(time.time() - _t0, 1),
-                "Checkpoint": str(_ckpt),
-            }
-        )
-
-    assert _prev_ckpt is not None
-    sft_checkpoint_dir = _prev_ckpt
-    sft_elapsed_sec = round(time.time() - _t_all, 1)
+    )
+    run_swift_command(
+        _cmd,
+        cwd=DATASET_DIR,
+        extra_env={"NPROC_PER_NODE": "1"},
+        log_file=REPO_DIR / "output" / "logs" / "sft_judge.log",
+    )
+    judge_elapsed_sec = round(time.time() - _t0, 1)
+    judge_checkpoint_dir = find_latest_checkpoint(judge_output_root)
+    if not judge_checkpoint_dir:
+        raise RuntimeError(f"Judge SFT hoàn tất nhưng không tìm thấy checkpoint-* trong {judge_output_root}")
 
     _meta = {
-        "stage": "sft",
-        "base_model": "Qwen/Qwen3-VL-4B-Instruct",
-        "curriculum_strategy": curriculum_strategy.value,
-        "phases": _phase_logs,
-        "total_epochs": sum(_phase_epochs),
-        "learning_rate": sft_lr_input.value.strip(),
+        "stage": "judge_sft",
+        "base_model": "Qwen/Qwen3-VL-2B-Instruct",
+        "dataset": "JayceonHo/MedVR-3K (judge.jsonl)",
+        "epochs": int(judge_epochs_input.value),
+        "learning_rate": judge_lr_input.value.strip(),
         "lora_rank": int(lora_rank_input.value),
         "lora_alpha": int(lora_alpha_input.value),
         "per_device_train_batch_size": _bs,
         "gradient_accumulation_steps": _ga,
         "effective_batch_size": _bs * _ga,
     }
-    (sft_checkpoint_dir / "smart_med_training_config.json").write_text(
+    (judge_checkpoint_dir / "smart_med_training_config.json").write_text(
         json.dumps(_meta, indent=2), encoding="utf-8"
     )
 
-    mo.vstack(
-        [
-            mo.md(f"✅ **SFT Curriculum hoàn tất (`{sft_elapsed_sec}s`)** — Final Checkpoint: `{sft_checkpoint_dir}`"),
-            mo.ui.table(pd.DataFrame(_phase_logs)),
-        ]
+    mo.md(
+        f"✅ **Finetune Judgment VLM hoàn tất (`{judge_elapsed_sec}s`)**\n"
+        f"- **Checkpoint:** `{judge_checkpoint_dir}`"
     )
-    return sft_checkpoint_dir, sft_elapsed_sec
+    return judge_checkpoint_dir, judge_elapsed_sec
 
 
 @app.cell
 def _(
+    DATASET_DIR,
+    REPO_DIR,
+    gc,
+    hf_token_input,
+    json,
+    judge_checkpoint_dir,
+    mo,
+    pd,
+    run_sanity_eval,
+    snapshot_download,
+    sys,
+    torch,
+    use_hf_source,
+):
+    sanity_rows = []
+    if run_sanity_eval.value:
+        _src_dir = str(REPO_DIR / "src")
+        if _src_dir not in sys.path:
+            sys.path.insert(0, _src_dir)
+        from vlm_reward import VLMJudgeScorer
+
+        _base_ref = "Qwen/Qwen3-VL-2B-Instruct"
+        if use_hf_source.value:
+            _local_2b = REPO_DIR / "artifacts" / "Qwen3-VL-2B-Instruct"
+            if not _local_2b.exists():
+                mo.output.replace(mo.md("📥 Đang tải `Qwen/Qwen3-VL-2B-Instruct` từ HF để kiểm tra Judge..."))
+                snapshot_download(
+                    repo_id="Qwen/Qwen3-VL-2B-Instruct",
+                    local_dir=str(_local_2b),
+                    token=hf_token_input.value.strip() or None,
+                )
+            _base_ref = str(_local_2b)
+
+        _ex_file = DATASET_DIR / "judge_example.jsonl"
+        _samples = []
+        if _ex_file.exists():
+            with open(_ex_file, "r", encoding="utf-8") as _f:
+                for _line in _f:
+                    if _line.strip():
+                        _samples.append(json.loads(_line))
+        else:
+            with open(DATASET_DIR / "judge.jsonl", "r", encoding="utf-8") as _f:
+                for _i, _line in enumerate(_f):
+                    if _i >= 3:
+                        break
+                    _obj = json.loads(_line)
+                    _user_txt = _obj["messages"][1]["content"]
+                    _samples.append(
+                        {
+                            "id": f"judge_{_i}",
+                            "question": _user_txt[:300],
+                            "response": _obj["messages"][2]["content"],
+                            "image": _obj["images"][0] if _obj.get("images") else None,
+                        }
+                    )
+
+        mo.output.replace(mo.md("🔎 Đang chạy kiểm tra `VLMJudgeScorer` (logits trên `1..5`)..."))
+        _scorer = VLMJudgeScorer(
+            lora=str(judge_checkpoint_dir),
+            base=_base_ref,
+            image_root=str(DATASET_DIR),
+            verbose=False,
+        )
+        for _idx, _row in enumerate(_samples[:5]):
+            _res = _scorer.score(_row.get("question", ""), _row.get("response", ""), _row.get("image"))
+            _dims = _res["dims"] or [None, None, None]
+            sanity_rows.append(
+                {
+                    "id": _row.get("id", _idx),
+                    "scorable": _res["scorable"],
+                    "logic": round(_dims[0], 3) if _dims[0] is not None else None,
+                    "factual": round(_dims[1], 3) if _dims[1] is not None else None,
+                    "image_align": round(_dims[2], 3) if _dims[2] is not None else None,
+                    "reward": round(_res["reward"], 4) if _res["reward"] is not None else None,
+                }
+            )
+        del _scorer
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    sanity_df = pd.DataFrame(sanity_rows)
+    _view = (
+        mo.vstack([mo.md("### Kiểm tra Sanity Judgment VLM (`MedVLMReward`)"), mo.ui.table(sanity_df)])
+        if sanity_rows
+        else mo.md("ℹ️ Đã bỏ qua bước kiểm tra Judge Sanity.")
+    )
+    _view
+    return (sanity_df,)
+
+
+@app.cell
+def _(
+    hf_judge_repo,
     hf_private,
-    hf_sft_repo,
     hf_token_input,
     hf_un_input,
+    judge_checkpoint_dir,
+    judge_elapsed_sec,
     mo,
     push_folder_to_hf,
     push_to_hf,
-    sft_checkpoint_dir,
-    sft_elapsed_sec,
 ):
-    sft_hf_url = ""
+    judge_hf_url = ""
     _token = hf_token_input.value.strip()
     _un = hf_un_input.value.strip()
-    _repo = hf_sft_repo.value.strip()
+    _repo = hf_judge_repo.value.strip()
 
     if push_to_hf.value:
         if not _token or not _un:
             raise RuntimeError("Thiếu `HF_TOKEN` hoặc `HF_UN` (từ `.env` hoặc form) để push lên HuggingFace.")
         _repo_id = _repo if "/" in _repo else f"{_un}/{_repo}"
-        mo.output.replace(mo.md(f"☁️ Đang upload SFT LoRA lên `{_repo_id}` (public={not hf_private.value})..."))
-        sft_hf_url = push_folder_to_hf(
-            sft_checkpoint_dir,
+        mo.output.replace(mo.md(f"☁️ Đang upload Judge LoRA lên `{_repo_id}` (public={not hf_private.value})..."))
+        judge_hf_url = push_folder_to_hf(
+            judge_checkpoint_dir,
             _repo_id,
             _token,
             bool(hf_private.value),
-            "Upload SMART-Med SFT (Qwen3-VL-4B) Curriculum LoRA checkpoint",
-            base_model_id="Qwen/Qwen3-VL-4B-Instruct",
+            "Upload SMART-Med Judgment VLM (Qwen3-VL-2B) LoRA checkpoint",
+            base_model_id="Qwen/Qwen3-VL-2B-Instruct",
         )
 
     mo.md(
-        f"## Tổng kết Bước 2/3: SFT Curriculum\n"
-        f"- **Local Checkpoint:** `{sft_checkpoint_dir}`\n"
-        f"- **Thời gian train:** `{sft_elapsed_sec}s`\n"
+        f"## Tổng kết Bước 1/3: Judgment VLM\n"
+        f"- **Local Checkpoint:** `{judge_checkpoint_dir}`\n"
+        f"- **Thời gian train:** `{judge_elapsed_sec}s`\n"
         f"- **Visibility:** `{'Private' if hf_private.value else 'Public'}`\n"
-        f"- **HuggingFace URL:** {sft_hf_url or 'Chưa push'}\n\n"
-        f"👉 Dùng repo này cho tham số `SFT Adapter` trong `train_3_grpo_molab.py`."
+        f"- **HuggingFace URL:** {judge_hf_url or 'Chưa push'}\n\n"
+        f"👉 Dùng repo này cho tham số `Judge Adapter` trong `train_3_grpo_molab.py`."
     )
-    return (sft_hf_url,)
+    return (judge_hf_url,)
 
 
 if __name__ == "__main__":
